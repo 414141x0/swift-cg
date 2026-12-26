@@ -198,6 +198,19 @@ public final class CGImage: Sendable {
     private func with(_ picture: Board.Pixels, _ layout: PixelLayout? = nil, bytesPerRow: Int? = nil) -> CGImage {
         CGImage(picture, layout ?? self.layout, colorSpace, bytesPerRow: bytesPerRow ?? self.bytesPerRow, interpolates: shouldInterpolate, renderingIntent, isMask: isMask, headroom: contentHeadroom)
     }
+    /// Pixels that somebody has read already, one after the other from the top left, with colours multiplied by the opacity.
+    package convenience init(_ b: Bitmap, _ space: CGColorSpace, isOpaque: Bool) {
+        let isGray = space.numberOfComponents == 1, l = PixelLayout(isOpaque ? isGray ? 0 : 5 : 1, space, bits: 8)!
+        self.init(.plain(b), l, space, bytesPerRow: b.width * l.bytes)
+    }
+    package convenience init(_ b: DeepBitmap, _ space: CGColorSpace, isOpaque: Bool) {
+        let isGray = space.numberOfComponents == 1, l = PixelLayout(0x1000 | (isOpaque ? isGray ? 0 : 5 : 1), space, bits: 16)!
+        self.init(.deep(b), l, space, bytesPerRow: b.width * l.bytes)
+    }
+    /// What it is made of. A picture with 8 bits has no deep one.
+    package var bitmap: Bitmap { picture.bitmap }
+    package var deepBitmap: DeepBitmap? { if case .deep(let b) = picture { b } else { nil } }
+
     /// Pixels have 8 or 16 bits for each number, or are floating-point numbers of 16 or 32 bits. `nil` for others, and if there are too few bytes.
     /// - Parameter decode: What the least and the most that each number can be stand for, usually 0 and 1. Only for pixels with 8 bits.
     public convenience init?(width: Int, height: Int, bitsPerComponent: Int, bitsPerPixel: Int, bytesPerRow: Int, space: CGColorSpace, bitmapInfo: CGBitmapInfo, provider: CGDataProvider,

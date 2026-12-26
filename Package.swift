@@ -10,16 +10,22 @@ let package = Package(
     products: [
         .library(name: "CG", targets: ["CG"]),
         .library(name: "Raster", targets: ["Raster"]),
+        .library(name: "ByteCodecs", targets: ["ByteCodecs"]),
+        .library(name: "ImageCodecs", targets: ["ImageCodecs"]),
+        .library(name: "CGImageIO", targets: ["CGImageIO"]),
     ],
     dependencies: [.package(url: "https://github.com/414141x0/swift-simd.git", from: "0.2.0")],
     targets: [
         .target(name: "Raster", dependencies: [.product(name: "SIMDKit", package: "swift-simd")], swiftSettings: settings),
         .target(name: "CG", dependencies: ["Raster", .product(name: "SIMDKit", package: "swift-simd")], swiftSettings: settings),
+        .target(name: "ByteCodecs", dependencies: ["Raster"], swiftSettings: settings),
+        .target(name: "ImageCodecs", dependencies: ["ByteCodecs", "Raster", .product(name: "SIMDKit", package: "swift-simd")], swiftSettings: settings),
+        .target(name: "CGImageIO", dependencies: ["ImageCodecs", "ByteCodecs", "Raster", "CG"], swiftSettings: settings),
         // The same drawings with Apple's framework, to compare with.
         .target(name: "Apple", path: "Tests/Apple"),
         // The same file twice: once with Apple's framework, and once with this package.
         .target(name: "AppleScenes", path: "Tests/AppleScenes", swiftSettings: [.define("APPLE"), .swiftLanguageMode(.v5)]),
         .target(name: "OwnScenes", dependencies: ["CG"], path: "Tests/OwnScenes", swiftSettings: [.swiftLanguageMode(.v5)]),
-        .testTarget(name: "CGTests", dependencies: ["CG", "Raster", "Apple", "AppleScenes", "OwnScenes"], swiftSettings: settings),
+        .testTarget(name: "CGTests", dependencies: ["CG", "CGImageIO", "ImageCodecs", "ByteCodecs", "Raster", "Apple", "AppleScenes", "OwnScenes"], swiftSettings: settings),
     ]
 )

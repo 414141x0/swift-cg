@@ -1,6 +1,6 @@
 # swift-cg
 
-2D drawing on the processor with the API of Core Graphics: paths and what they have in common, strokes, clips, gradients, shadows, patterns, images, layers and blend modes, into bitmaps with 8, 16 or 32 bits for each number. Written from scratch in memory-safe Swift, works in Embedded Swift, and depends on nothing but [swift-simd](https://github.com/414141x0/swift-simd).
+2D drawing on the processor with the API of Core Graphics, and the files that pictures come in: paths and what they have in common, strokes, clips, gradients, shadows, patterns, images, layers and blend modes, into bitmaps with 8, 16 or 32 bits for each number. Written from scratch in memory-safe Swift, works in Embedded Swift, and depends on nothing but [swift-simd](https://github.com/414141x0/swift-simd).
 
 ```swift
 import CG
@@ -17,6 +17,34 @@ let pixels = context.data        // [UInt8]
 |---|---|
 | `CG` | `CGContext`, `CGPath`, `CGColor`, `CGColorSpace`, `CGGradient`, `CGShading`, `CGFunction`, `CGPattern`, `CGLayer`, `CGImage`, `CGFont`, `CGAffineTransform` and the geometry types, with Apple's names, parameters and results |
 | `Raster` | What is underneath, to use directly: `Path`, `Stroker`, `CoverageBuilder`, `Canvas`, `DeepCanvas`, gradients and 32 ways to blend, in `Float` with y pointing down |
+| `CGImageIO` | `CGImageSource` and `CGImageDestination`: pictures from files and into them, with what a camera says about them, and small versions |
+| `ImageCodecs` | PNG, JPEG, TIFF, GIF and BMP, to use directly |
+| `ByteCodecs` | Deflate and Brotli, both ways, and checksums |
+
+## Files
+
+```swift
+import CGImageIO
+
+let source = CGImageSource(data: bytes)!                    // [UInt8]
+let picture = source.image(), small = source.thumbnail(size: 200)
+source.info()?.orientation                                  // 6
+source.info()?.tags[.exif, 0x829D]                          // .numbers([1.8])
+
+let file = CGImageDestination(type: "public.jpeg")!
+file.add(source, quality: 0.9) { $0.tags = [] }             // The same picture without where it was taken
+let copy = file.finalize()
+```
+
+| | Reads | Writes |
+|---|---|---|
+| PNG | all kinds, interlaced too | 8 and 16 bits |
+| JPEG | baseline and progressive, grey, RGB and CMYK | baseline, with the smallest codes |
+| TIFF | 1 to 16 bits, strips and tiles, several pages, unpacked, PackBits, LZW and Deflate | 8 and 16 bits, Deflate |
+| GIF | everything, with movement | movement, each picture with its own 256 colours |
+| BMP | 1 to 32 bits | 24 and 32 bits |
+
+Colour profiles, orientation, density and EXIF come along where a format has them. There is no HEIC, WebP or moving PNG. What a file says is an `ImageInfo` instead of a dictionary of anything.
 
 ## Colour
 
@@ -50,18 +78,26 @@ One thread of an M4 Pro, into 1000 × 1000 pixels:
 | A translucent layer over everything | 2.3 |
 | A shadow with a blur of 30 under a shape of 800 × 800 | 8.5 |
 
+A photo of 3000 × 1687 pixels, and what Apple's ImageIO needs for the same:
+
+| | Reading | Apple's | Writing | Apple's |
+|---|---|---|---|---|
+| JPEG | 17 | 10 | 32, 0.6 MB | 26, 1.1 MB |
+| JPEG, an eighth of the size | 7 | | | |
+| PNG | 73 | 50 | 198, 5.9 MB | 178, 6.4 MB |
+
 Shapes go from their edges straight to pixels, eight at a time, without a mask in between.
 
 ## Add it
 
 ```swift
-.package(url: "https://github.com/414141x0/swift-cg.git", from: "0.2.0")
+.package(url: "https://github.com/414141x0/swift-cg.git", from: "0.3.0")
 ```
 
 and `.product(name: "CG", package: "swift-cg")` to the target. Needs Swift 6.4.
 
-`Tools/audit.sh` compiles all of it as Embedded Swift and checks that none of it is unsafe. `swift test` runs the tests, which on a Mac draw 33 scenes into six kinds of pixels with Apple's framework too and compare them.
+`Tools/audit.sh` compiles all of it as Embedded Swift and checks that none of it is unsafe. `swift test` runs the tests, which on a Mac draw 33 scenes into six kinds of pixels with Apple's framework too and compare them, and exchange files with its ImageIO.
 
 ## Licence
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE). The words that Brotli starts with come from its authors, see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
