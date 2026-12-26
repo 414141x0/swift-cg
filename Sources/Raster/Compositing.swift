@@ -17,7 +17,8 @@ public enum ColorCompositeMode: UInt8, Sendable {
 
 extension ColorCompositeMode {
     /// The colour of a pixel after putting `s` on `b`. All colours are multiplied by their opacity.
-    @inline(__always) func composite(_ s: SIMD4<Float>, over b: SIMD4<Float>) -> SIMD4<Float> {
+    /// - Parameter isOpen: Whether colours can be brighter than white.
+    @inline(__always) func composite(_ s: SIMD4<Float>, over b: SIMD4<Float>, isOpen: Bool = false) -> SIMD4<Float> {
         let sa = s.w, ba = b.w
         switch self {
         case .clear: return .zero
@@ -32,7 +33,7 @@ extension ColorCompositeMode {
         case .srcAtop: return s * ba + b * (1 - sa)
         case .destAtop: return b * sa + s * (1 - ba)
         case .xor: return s * (1 - ba) + b * (1 - sa)
-        case .plus: return (s + b).lesser(SIMD4(repeating: 1))
+        case .plus: return (s + b).lesser(isOpen ? SIMD4(.infinity, .infinity, .infinity, 1) : SIMD4(repeating: 1))
         case .plusDarker:
             // As much darker as both are together.
             let sum = s + b, a = min(1, sum.w)
@@ -47,14 +48,16 @@ extension ColorCompositeMode {
         let cs = s / sa, cb = b / ba
         var m = SIMD4<Float>()
         switch self {
-        case .hue: m = Self.setLuminosity(Self.setSaturation(cs, Self.saturation(cb)), Self.luminosity(cb))
-        case .saturation: m = Self.setLuminosity(Self.setSaturation(cb, Self.saturation(cs)), Self.luminosity(cb))
-        case .color: m = Self.setLuminosity(cs, Self.luminosity(cb))
-        case .luminosity: m = Self.setLuminosity(cb, Self.luminosity(cs))
+        case .hue: m = Self.setLuminosity(Self.setSaturation(cs, Self.saturation(cb)), Self.luminosity(cb), isOpen)
+        case .saturation: m = Self.setLuminosity(Self.setSaturation(cb, Self.saturation(cs)), Self.luminosity(cb), isOpen)
+        case .color: m = Self.setLuminosity(cs, Self.luminosity(cb), isOpen)
+        case .luminosity: m = Self.setLuminosity(cb, Self.luminosity(cs), isOpen)
         default: for i in 0..<3 { m[i] = blend(cs[i], cb[i]) }
         }
         m.w = 1
-        return outside + m * (sa * ba)
+        let all = outside + m * (sa * ba)
+        // Dividing by nearly nothing makes any amount of light.
+        return isOpen && (self == .openDodge || self == .openBurn) ? all.lesser(SIMD4(repeating: 1)).greater(.zero) : all
     }
 
     private func blend(_ s: Float, _ b: Float) -> Float {
@@ -81,9 +84,10 @@ extension ColorCompositeMode {
 
     private static func luminosity(_ c: SIMD4<Float>) -> Float { 0.3 * c.x + 0.59 * c.y + 0.11 * c.z }
     private static func saturation(_ c: SIMD4<Float>) -> Float { max(c.x, c.y, c.z) - min(c.x, c.y, c.z) }
-    private static func setLuminosity(_ c: SIMD4<Float>, _ l: Float) -> SIMD4<Float> {
+    private static func setLuminosity(_ c: SIMD4<Float>, _ l: Float, _ isOpen: Bool) -> SIMD4<Float> {
         let d = l - luminosity(c)
         var r = c + d
+        if isOpen { return r }
         let low = min(r.x, r.y, r.z), high = max(r.x, r.y, r.z)
         if low < 0 { r = (r - l) * (l / (l - low)) + l }
         if high > 1 { r = (r - l) * ((1 - l) / (high - l)) + l }

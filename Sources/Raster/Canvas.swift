@@ -14,14 +14,11 @@ public enum Sampling: UInt8, Sendable {
 /// A rectangle of pixels to draw into. Row numbers grow downwards, so the first transform usually turns y around.
 public struct Canvas: PaintSink, Sendable {
     struct Layer { var rect: PixelRect, pixels: [UInt8] }
-    /// `bounds` is what `rect` would be if pixels could be cut.
-    private struct Clip { var rect: PixelRect, mask: [UInt8]?, bounds = Rect2D.zero }
+    typealias Clip = Stencil.Clip
 
     public let rect: PixelRect
     private var layers: [Layer]
-    private var clips: [Clip]
-    private var transforms: [AffineTransform2D]
-    private var builder = CoverageBuilder()
+    private var stencil: Stencil
     /// Used for one row after another.
     private var row: [UInt8] = []
     /// The coverage of a small shape.
@@ -31,13 +28,12 @@ public struct Canvas: PaintSink, Sendable {
     public var opacity: Float = 1
     public var sampling = Sampling.smooth
     /// Whether pixels at the edge of a shape may be covered in part.
-    public var isSmooth = true
+    public var isSmooth: Bool { get { stencil.isSmooth } set { stencil.isSmooth = newValue } }
 
     public init(_ rect: PixelRect, transform: AffineTransform2D = .identity) {
         self.rect = rect
         layers = [Layer(rect: rect, pixels: Self.blank(rect))]
-        clips = [Clip(rect: rect, mask: nil, bounds: Rect2D(rect))]
-        transforms = [transform]
+        stencil = Stencil(rect, transform)
     }
     /// Goes on with a picture.
     public init(_ picture: consuming Bitmap, transform: AffineTransform2D = .identity) {
@@ -45,8 +41,7 @@ public struct Canvas: PaintSink, Sendable {
         precondition(picture.pixels.count == r.width &* r.height &* 4)
         rect = r
         layers = [Layer(rect: r, pixels: picture.pixels)]
-        clips = [Clip(rect: r, mask: nil, bounds: Rect2D(r))]
-        transforms = [transform]
+        stencil = Stencil(r, transform)
     }
     private static func blank(_ r: PixelRect) -> [UInt8] {
         let n = r.width &* r.height &* 4
@@ -58,118 +53,47 @@ public struct Canvas: PaintSink, Sendable {
     /// What has been drawn.
     public func bitmap() -> Bitmap { Bitmap(width: rect.width, height: rect.height, pixels: layers[0].pixels) }
 
-    public var transform: AffineTransform2D { transforms[transforms.count &- 1] }
-    public mutating func push(_ t: AffineTransform2D) { transforms.append(transform.concatenated(t)) }
-    public mutating func popTransform() { transforms.removeLast() }
+    public var transform: AffineTransform2D { stencil.transform }
+    public mutating func push(_ t: AffineTransform2D) { stencil.push(t) }
+    public mutating func popTransform() { stencil.popTransform() }
 
     // MARK: - Clips
 
     /// How many clips there are. Give it to `popClips` later to get back.
-    public var clipCount: Int { clips.count }
-    public mutating func popClips(to n: Int) { clips.removeLast(clips.count &- n) }
+    public var clipCount: Int { stencil.count }
+    public mutating func popClips(to n: Int) { stencil.pop(to: n) }
     /// The pixels that can be drawn on.
-    public var clipRect: PixelRect { clips[clips.count &- 1].rect }
+    public var clipRect: PixelRect { stencil.clip.rect }
     /// The same, but it may end in the middle of a pixel.
-    public var clipBounds: Rect2D { clips[clips.count &- 1].bounds }
-    private mutating func add(_ c: Clip, _ bounds: Rect2D) {
-        clips.append(Clip(rect: c.rect, mask: c.mask, bounds: clipBounds.intersection(bounds)))
-    }
-
-    /// The part of a shape that is inside the current clip.
-    private mutating func cover(_ path: Path, _ rule: FillRule, _ t: AffineTransform2D) -> Clip {
-        let clip = clips[clips.count &- 1], all = PixelRect(around: path.bounds(t)), r = clip.rect.intersection(all)
-        if r.isEmpty { return Clip(rect: r, mask: nil) }
-        builder.begin(r, isInside: r == all)
-        builder.draw(path, t)
-        var mask = builder.finish(rule).pixels
-        if !isSmooth { for i in mask.indices { mask[i] = mask[i] >= 128 ? 255 : 0 } }
-        if let outer = clip.mask { Self.limit(&mask, r, outer, clip.rect) }
-        return Clip(rect: r, mask: mask)
-    }
-    private static func limit(_ mask: inout [UInt8], _ r: PixelRect, _ outer: [UInt8], _ o: PixelRect) {
-        var m = mask.mutableSpan
-        var bytes = m.mutableBytes
-        let other = outer.span.bytes
-        for y in 0..<r.height {
-            var i = y &* r.width, k = (r.y &+ y &- o.y) &* o.width &+ r.x &- o.x
-            let end = i &+ r.width
-            while i &+ 8 <= end {
-                bytes.storeBytes(of: multiplied255(bytes.bytes.load(fromByteOffset: i, as: SIMD8<UInt8>.self), other.load(fromByteOffset: k, as: SIMD8<UInt8>.self)), toByteOffset: i, as: SIMD8<UInt8>.self)
-                i &+= 8; k &+= 8
-            }
-            while i < end {
-                bytes.storeBytes(of: multiplied255(bytes.bytes.load(fromByteOffset: i, as: UInt8.self), other.load(fromByteOffset: k, as: UInt8.self)), toByteOffset: i, as: UInt8.self)
-                i &+= 1; k &+= 1
-            }
-        }
-    }
-
-    public mutating func pushClip(_ path: Path, _ rule: FillRule) { add(cover(path, rule, transform), path.bounds(transform)) }
+    public var clipBounds: Rect2D { stencil.clip.bounds }
+    public mutating func pushClip(_ path: Path, _ rule: FillRule) { stencil.push(path, rule) }
     /// Limits what follows to a box, whose edges may go through pixels if it isn't turned.
-    public mutating func pushClip(_ box: Rect2D) {
-        let t = transform
-        if t.isUpright {
-            let b = Path(box).bounds(t)
-            if b.minX == b.minX.rounded(), b.maxX == b.maxX.rounded(), b.minY == b.minY.rounded(), b.maxY == b.maxY.rounded() { return pushBounds(box) }
-        }
-        pushClip(Path(box), .nonZero)
-    }
-    public mutating func pushBounds(_ box: Rect2D) {
-        let t = transform
-        guard t.isUpright else { pushClip(Path(box), .nonZero); return }
-        // Half-covered pixels at the edge would weaken shapes that end there too.
-        let b = Path(box).bounds(t), outer = clips[clips.count &- 1], r = PixelRect(around: b).intersection(outer.rect)
-        guard let mask = outer.mask else { add(Clip(rect: r, mask: nil), b); return }
-        add(Clip(rect: r, mask: Self.part(mask, outer.rect, r)), b)
-    }
-    private static func part(_ mask: [UInt8], _ outer: PixelRect, _ r: PixelRect) -> [UInt8] {
-        var part: [UInt8] = []
-        part.reserveCapacity(r.width &* r.height)
-        for y in 0..<r.height {
-            let from = (r.y &+ y &- outer.y) &* outer.width &+ r.x &- outer.x
-            part.append(contentsOf: mask[from..<from &+ r.width])
-        }
-        return part
-    }
+    public mutating func pushClip(_ box: Rect2D) { stencil.push(box) }
+    public mutating func pushBounds(_ box: Rect2D) { stencil.pushBounds(box) }
     /// Limits what follows by the opacity of a picture.
-    public mutating func pushClip(_ image: Bitmap, _ placement: AffineTransform2D, usesBrightness: Bool = false) {
-        let r = clipRect
-        var c = Canvas(r)
-        c.sampling = sampling
-        c.draw(image, transform.concatenated(placement))
-        let from = c.layers[0].pixels, n = r.width &* r.height
-        var mask = [UInt8](capacity: n) { out in
-            for i in 0..<n {
-                let p = i &* 4
-                if usesBrightness { out.append(UInt8(truncatingIfNeeded: (UInt32(from[p]) &* 54 &+ UInt32(from[p &+ 1]) &* 183 &+ UInt32(from[p &+ 2]) &* 19 &+ 128) &>> 8)) } else { out.append(from[p &+ 3]) }
-            }
-        }
-        let outer = clips[clips.count &- 1]
-        if let m = outer.mask { Self.limit(&mask, r, m, outer.rect) }
-        add(Clip(rect: r, mask: mask), Path(Rect2D(minX: 0, minY: 0, maxX: Float(image.width), maxY: Float(image.height))).bounds(transform.concatenated(placement)))
-    }
-    public mutating func popClip() { clips.removeLast() }
+    public mutating func pushClip(_ image: Bitmap, _ placement: AffineTransform2D, usesBrightness: Bool = false) { stencil.push(image, placement, usesBrightness: usesBrightness, sampling) }
+    public mutating func popClip() { stencil.pop(to: stencil.count &- 1) }
 
     // MARK: - Shapes
 
-    public mutating func paint(_ paint: Paint) { apply(paint, clips[clips.count &- 1]) }
+    public mutating func paint(_ paint: Paint) { apply(paint, stencil.clip) }
 
     public mutating func fill(_ path: Path, _ rule: FillRule, _ paint: Paint) {
-        let t = transform, clip = clips[clips.count &- 1]
+        let t = transform, clip = stencil.clip
         if case .color(let c) = paint, mode == .srcOver, isSmooth, clip.mask == nil {
             // Straight from the edges to the pixels, without a mask in between.
             let all = PixelRect(around: path.bounds(t)), r = clip.rect.intersection(all)
             if r.isEmpty { return }
             let color = SolidRow(Self.bytes(c, opacity)), isSmall = CoverageBuilder.isSmall(r)
             if !isSmall || r == all {
-                builder.begin(r, isInside: r == all)
-                builder.draw(path, t)
-                if !isSmall { return Self.fill(&builder, rule, color, r, &layers[layers.count &- 1]) }
-                builder.finish(rule, into: &small)
+                stencil.builder.begin(r, isInside: r == all)
+                stencil.builder.draw(path, t)
+                if !isSmall { return Self.fill(&stencil.builder, rule, color, r, &layers[layers.count &- 1]) }
+                stencil.builder.finish(rule, into: &small)
                 return Self.fill(small, color, r, &layers[layers.count &- 1])
             }
         }
-        apply(paint, cover(path, rule, t))
+        apply(paint, stencil.cover(path, rule, t))
     }
     private static func fill(_ builder: inout CoverageBuilder, _ rule: FillRule, _ color: SolidRow, _ r: PixelRect, _ layer: inout Layer) {
         let l = layer.rect
@@ -198,7 +122,7 @@ public struct Canvas: PaintSink, Sendable {
 
     /// Fills a box, much faster than a path if it isn't turned.
     public mutating func fill(_ box: Rect2D, _ paint: Paint) {
-        let t = transform, clip = clips[clips.count &- 1]
+        let t = transform, clip = stencil.clip
         guard case .color(let c) = paint, mode == .srcOver, t.isUpright, clip.mask == nil else { fill(Path(box), .nonZero, paint); return }
         var b = Path(box).bounds(t)
         if !isSmooth { b = Rect2D(minX: b.minX.rounded(), minY: b.minY.rounded(), maxX: b.maxX.rounded(), maxY: b.maxY.rounded()) }
@@ -225,17 +149,17 @@ public struct Canvas: PaintSink, Sendable {
 
     /// Fills a mask that was made before with a colour.
     public mutating func fill(_ mask: Mask, _ paint: Paint) {
-        let clip = clips[clips.count &- 1], r = mask.rect.intersection(clip.rect)
+        let clip = stencil.clip, r = mask.rect.intersection(clip.rect)
         if r.isEmpty { return }
-        var part = r == mask.rect ? mask.pixels : Self.part(mask.pixels, mask.rect, r)
-        if let outer = clip.mask { Self.limit(&part, r, outer, clip.rect) }
+        var part = r == mask.rect ? mask.pixels : Stencil.part(mask.pixels, mask.rect, r)
+        if let outer = clip.mask { Stencil.limit(&part, r, outer, clip.rect) }
         apply(paint, Clip(rect: r, mask: part))
     }
 
     /// Edges have to be smooth, since coverage is.
     public var pixelTransform: AffineTransform2D? { isSmooth ? transform : nil }
     public mutating func fill(_ coverage: Span<UInt8>, from start: Int, _ rect: PixelRect, _ color: RGBA) {
-        let clip = clips[clips.count &- 1], r = rect.intersection(clip.rect)
+        let clip = stencil.clip, r = rect.intersection(clip.rect)
         if r.isEmpty { return }
         guard mode == .srcOver, clip.mask == nil else {
             var own: [UInt8] = []
@@ -340,7 +264,7 @@ public struct Canvas: PaintSink, Sendable {
         popGroup(.destIn, opacity: 1)
     }
     public mutating func popGroup(_ mode: ColorCompositeMode, opacity: Float) {
-        let top = layers.removeLast(), clip = clips[clips.count &- 1], from = top.pixels.span.bytes
+        let top = layers.removeLast(), clip = stencil.clip, from = top.pixels.span.bytes
         // Some modes change what is below even where there is nothing on top, but never outside the clip.
         let area = mode == .srcOver ? Clip(rect: top.rect, mask: nil) : clip
         Self.blend(area, into: &layers[layers.count &- 1], mode, Self.level(opacity), &row) { out, x, y in
@@ -384,7 +308,7 @@ public struct Canvas: PaintSink, Sendable {
             }
         }
         guard let inverse = toImage.inverse else { return }
-        let clip = cover(Path(Rect2D(minX: 0, minY: 0, maxX: Float(image.width), maxY: Float(image.height))), .nonZero, t)
+        let clip = stencil.cover(Path(Rect2D(minX: 0, minY: 0, maxX: Float(image.width), maxY: Float(image.height))), .nonZero, t)
         let small = source, from = small.pixels.span.bytes, w = small.width, h = small.height
         // Places in 65536ths of a pixel, which add up without rounding.
         func fixed(_ v: Float) -> Int { Int((Double(v) * 65536).rounded()) }
@@ -437,11 +361,11 @@ public struct Canvas: PaintSink, Sendable {
     private mutating func drawUpright(_ image: Bitmap, _ t: AffineTransform2D, _ isOpaque: Bool) {
         let box = Rect2D(minX: min(t.dx, t.dx + t.xx * Float(image.width)), minY: min(t.dy, t.dy + t.yy * Float(image.height)),
                          maxX: max(t.dx, t.dx + t.xx * Float(image.width)), maxY: max(t.dy, t.dy + t.yy * Float(image.height)))
-        let clip = clips[clips.count &- 1], r = PixelRect(around: box).intersection(clip.rect)
+        let clip = stencil.clip, r = PixelRect(around: box).intersection(clip.rect)
         guard !r.isEmpty, let inverse = t.inverse else { return }
         let isSharp = box.minX == box.minX.rounded() && box.minY == box.minY.rounded() && box.maxX == box.maxX.rounded() && box.maxY == box.maxY.rounded()
-        let area = !isSharp && isSmooth ? cover(Path(box), .nonZero, .identity)
-            : clip.mask.map { Clip(rect: r, mask: r == clip.rect ? $0 : Self.part($0, clip.rect, r)) } ?? Clip(rect: r, mask: nil)
+        let area = !isSharp && isSmooth ? stencil.cover(Path(box), .nonZero, .identity)
+            : clip.mask.map { Clip(rect: r, mask: r == clip.rect ? $0 : Stencil.part($0, clip.rect, r)) } ?? Clip(rect: r, mask: nil)
         if t.xx == 1, t.yy == 1, t.dx == t.dx.rounded(), t.dy == t.dy.rounded() {
             // Pixel by pixel.
             let left = Int(t.dx), top = Int(t.dy), from = image.pixels.span.bytes

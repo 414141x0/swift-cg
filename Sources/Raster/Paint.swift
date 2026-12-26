@@ -64,6 +64,22 @@ public struct Bitmap: Equatable, Sendable {
     public init(width: Int, height: Int, pixels: [UInt8]) { self.width = width; self.height = height; self.pixels = pixels }
 }
 
+/// A picture whose numbers aren't rounded, and can be more than 1 where it is brighter than white.
+public struct DeepBitmap: Equatable, Sendable {
+    public var width: Int
+    public var height: Int
+    /// Red, green, blue and opacity, with the colours multiplied by the opacity.
+    public var pixels: [SIMD4<Float>]
+    public init(width: Int, height: Int, pixels: [SIMD4<Float>]) { self.width = width; self.height = height; self.pixels = pixels }
+    public init(_ b: Bitmap) { self.init(width: b.width, height: b.height, pixels: (0..<b.width &* b.height).map { i in float4(SIMD4(b.pixels[i &* 4], b.pixels[i &* 4 &+ 1], b.pixels[i &* 4 &+ 2], b.pixels[i &* 4 &+ 3])) }) }
+    /// The same with 256 steps for each number.
+    public var bitmap: Bitmap {
+        var out = Bitmap(width: width, height: height, pixels: [UInt8](repeating: 0, count: pixels.count &* 4)), to = out.pixels.mutableSpan
+        for i in pixels.indices { let c = pixels[i].greater(.zero).lesser(SIMD4(repeating: 1)).unitBytes; for k in 0..<4 { to[i &* 4 &+ k] = c[k] } }
+        return out
+    }
+}
+
 /// Something that glyphs can be drawn into: pixels, a document, or a program that wants to know what is in them.
 ///
 /// Coordinates go through the transforms pushed so far, the last one first.
@@ -198,6 +214,31 @@ public struct GradientShader: Sendable {
         return float4(out.one(0))
     }
 
+    /// The colour of one pixel, multiplied by its opacity, without being rounded.
+    func exact(_ x: Float, _ y: Float) -> RGBA {
+        let p = toGradient.apply(Point2D(x: x, y: y))
+        var t: Float
+        switch kind {
+        case .linear: t = p.x * c[0] + p.y * c[1] + c[2]
+        case .sweep:
+            let angle = Self.turns(SIMD4(repeating: p.y - c[1]), SIMD4(repeating: p.x - c[0]))[0], whole = angle < 0 ? angle + 1 : angle
+            t = c[3] == 0 ? whole * (2 * .pi) < c[2] ? -1 : 2 : whole * 2 * .pi / c[3] - c[2] / c[3]
+        case .radial:
+            let q = p - Point2D(x: c[0], y: c[1]), a = c[6], b = q.x * c[3] + q.y * c[4] + c[2] * c[5], e = q.x * q.x + q.y * q.y - c[2] * c[2]
+            if a.magnitude < 1e-6 * (c[3] * c[3] + c[4] * c[4] + c[5] * c[5]) { if b == 0 { return .zero }; t = e / (2 * b) }
+            else {
+                let d = b * b - a * e
+                if d < 0 { return .zero }
+                let root = d.squareRoot(), t0 = (b + root) / a, t1 = (b - root) / a
+                t = max(t0, t1)
+                if c[2] + t * c[5] < 0 || t > to { t = min(t0, t1) }
+            }
+            if c[2] + t * c[5] < 0 { return .zero }
+        }
+        var s = Segment()
+        return exact(at: t, &s)
+    }
+
     /// The colours of a row of pixels, the first of which has its centre at (x, y). They are worked out four at a time.
     @inline(never) @_lifetime(out: copy out)
     func row(_ x: Float, _ y: Float, _ out: inout MutableRawSpan) {
@@ -287,7 +328,8 @@ public struct GradientShader: Sendable {
         for j in 0..<min(4, n &- i) where !t[j].isNaN { out.put(color(at: t[j], &s), (i &+ j) &* 4) }
     }
 
-    private func color(at position: Float, _ s: inout Segment) -> SIMD4<UInt8> {
+    private func color(at position: Float, _ s: inout Segment) -> SIMD4<UInt8> { exact(at: position, &s).unitBytes }
+    private func exact(at position: Float, _ s: inout Segment) -> RGBA {
         var t = position
         if t < from || t > to { return .zero }
         if t < first || t > last, extend != .pad {
@@ -297,7 +339,7 @@ public struct GradientShader: Sendable {
         }
         if !(t >= s.low && t < s.high) { find(t, &s) }
         let c = s.base.lowHalf + t * s.slope.lowHalf
-        return (isPremultiplied ? c : c.premultiplied).unitBytes
+        return isPremultiplied ? c : c.premultiplied
     }
     private func find(_ t: Float, _ s: inout Segment) {
         let n = offsets.count

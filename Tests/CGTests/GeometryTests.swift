@@ -101,4 +101,13 @@ func text(_ p: CGPath) -> String {
         let loop = CGPath(ellipseIn: CGRect(x: -2, y: -2, width: 4, height: 4), transform: nil).copy(strokingWithWidth: 10, lineCap: .butt, lineJoin: .miter, miterLimit: 10)
         for i in 0..<60 { #expect(loop.contains(CGPoint(x: CGFloat(i) * 0.1, y: 0.3))) }
     }
+
+    @Test func `a transform can be taken apart`() {
+        let t = CGAffineTransform(a: 2, b: 0.5, c: -0.7, d: 1.5, tx: 3, ty: 4), p = t.decomposed()
+        #expect([p.scale.width - 2.0615528128088303, p.scale.height - 1.624988687743431, p.horizontalShear + 0.19402985074626863, p.rotation - 0.24497866312686414].allSatisfy { $0.magnitude < 1e-9 })
+        for t in [t, CGAffineTransform(a: 0, b: 1, c: 1, d: 0, tx: 0, ty: 0), CGAffineTransform(a: -2, b: 0, c: 0, d: 1, tx: 5, ty: 0)] {
+            let u = CGAffineTransform(t.decomposed())
+            #expect([t.a - u.a, t.b - u.b, t.c - u.c, t.d - u.d, t.tx - u.tx, t.ty - u.ty].allSatisfy { $0.magnitude < 1e-9 })
+        }
+    }
 }

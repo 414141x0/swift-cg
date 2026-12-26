@@ -174,13 +174,66 @@ public class CGPath {
         CGPath(raster(transform).dashed(lengths.map { Float($0) }, offset: Float(phase), scale: 4))
     }
 
+    // MARK: Together with others
+
+    private final var curves: Curves { Curves(verbs, points.map { SIMD2($0.x, $0.y) }) }
+    private convenience init(_ c: Curves) {
+        self.init(c.verbs, c.points.map { CGPoint(x: $0.x, y: $0.y) }, .zero)
+        start = lastStart
+    }
+    private final func combined(_ op: RegionOperation, _ other: CGPath, _ rule: CGPathFillRule) -> CGPath { CGPath(Regions(curves, rule.raster, other.curves, rule.raster).shape(op)) }
+    /// The same shape without outlines that cross, so that either rule fills it. What is open is closed.
+    public final func normalized(using rule: CGPathFillRule = .winding) -> CGPath { CGPath(Regions(curves, rule.raster).shape(.union)) }
+    /// What is in one or the other. In this and those below, curves stay curves, and the outlines of the result don't cross.
+    public final func union(_ other: CGPath, using rule: CGPathFillRule = .winding) -> CGPath { combined(.union, other, rule) }
+    /// What is in both.
+    public final func intersection(_ other: CGPath, using rule: CGPathFillRule = .winding) -> CGPath { combined(.intersection, other, rule) }
+    /// What is only in this one.
+    public final func subtracting(_ other: CGPath, using rule: CGPathFillRule = .winding) -> CGPath { combined(.subtraction, other, rule) }
+    /// What is in one of them, but not in both.
+    public final func symmetricDifference(_ other: CGPath, using rule: CGPathFillRule = .winding) -> CGPath { combined(.difference, other, rule) }
+    /// Whether there is anything that is in both.
+    public final func intersects(_ other: CGPath, using rule: CGPathFillRule = .winding) -> Bool {
+        boundingBox.intersects(other.boundingBox) && !Regions(curves, rule.raster, other.curves, rule.raster).isEmpty(.intersection)
+    }
+    /// The parts of these lines that are inside another shape.
+    public final func lineIntersection(_ other: CGPath, using rule: CGPathFillRule = .winding) -> CGPath { CGPath(Regions(other.curves, rule.raster, curves, isLine: true).lines(isInside: true)) }
+    /// The parts of these lines that are outside of another shape.
+    public final func lineSubtracting(_ other: CGPath, using rule: CGPathFillRule = .winding) -> CGPath { CGPath(Regions(other.curves, rule.raster, curves, isLine: true).lines(isInside: false)) }
+    /// Each connected part, with the holes in it.
+    public final func componentsSeparated(using rule: CGPathFillRule = .winding) -> [CGPath] { Regions(curves, rule.raster).parts().map { CGPath($0) } }
+    /// The path with lines instead of curves, which are at most `threshold` away from them.
+    public final func flattened(threshold: CGFloat) -> CGPath {
+        let out = CGMutablePath(), most = max(threshold, 1e-9)
+        func steps(_ v: CGFloat) -> Int { min(max(Int((v / most).squareRoot().rounded(.up)), 1), 4096) }
+        func size(_ x: CGFloat, _ y: CGFloat) -> CGFloat { (x * x + y * y).squareRoot() }
+        eachPiece { s, v, a, b, e in
+            switch v {
+            case .move: out.move(to: e)
+            case .line: out.addLine(to: e)
+            case .close: out.closeSubpath()
+            case .quad:
+                let n = steps(size(s.x - 2 * a.x + e.x, s.y - 2 * a.y + e.y) / 4)
+                for i in 1...n { let t = CGFloat(i) / CGFloat(n), u = 1 - t, p = u * u, q = 2 * u * t, r = t * t; out.addLine(to: i == n ? e : CGPoint(x: p * s.x + q * a.x + r * e.x, y: p * s.y + q * a.y + r * e.y)) }
+            case .cubic:
+                let n = steps(max(size(s.x - 2 * a.x + b.x, s.y - 2 * a.y + b.y), size(a.x - 2 * b.x + e.x, a.y - 2 * b.y + e.y)) * 0.75)
+                for i in 1...n {
+                    let t = CGFloat(i) / CGFloat(n), u = 1 - t, p = u * u * u, q = 3 * u * u * t, r = 3 * u * t * t, w = t * t * t
+                    out.addLine(to: i == n ? e : CGPoint(x: p * s.x + q * a.x + r * b.x + w * e.x, y: p * s.y + q * a.y + r * b.y + w * e.y))
+                }
+            }
+        }
+        return out
+    }
+
+    /// The first point of the last part.
+    private final var lastStart: CGPoint {
+        guard let i = verbs.lastIndex(of: .move) else { return .zero }
+        return points[verbs[..<i].reduce(0) { $0 + $1.size }]
+    }
     convenience init(_ p: Path) {
         self.init(p.verbs, p.points.map { CGPoint(x: CGFloat($0.x), y: CGFloat($0.y)) }, .zero)
-        if let i = verbs.lastIndex(of: .move) {
-            var n = 0
-            for v in verbs[..<i] { n += v.size }
-            start = points[n]
-        }
+        start = lastStart
     }
     final func raster(_ t: CGAffineTransform) -> Path {
         var p = Path()
@@ -267,15 +320,15 @@ extension CGPath {
     }
     fileprivate final func addArc(_ center: CGPoint, _ radius: CGFloat, _ from: CGFloat, by delta: CGFloat, _ t: CGAffineTransform) {
         let u = CGAffineTransform(a: radius, b: 0, c: 0, d: radius, tx: center.x, ty: center.y).concatenating(t)
-        var (y, x) = Trigonometry.sincos(from)
+        var (y, x) = Maths.sincos(from)
         let s = CGPoint(x: x, y: y).applying(u)
         if verbs.isEmpty { move(s) } else if currentPoint != s { line(s) }
         guard delta != 0, delta.isFinite, delta.magnitude < 1e6 else { return }
         let sign: CGFloat = delta < 0 ? -1 : 1, quarters = Int(delta.magnitude / (.pi / 2) + 1e-9), rest = delta - CGFloat(quarters) * sign * (.pi / 2)
         for _ in 0..<quarters { let (a, b) = (-y * sign, x * sign); arc(x, y, a, b, Self.round * sign, u); (x, y) = (a, b) }
         if rest.magnitude > 1e-9 {
-            let (b, a) = Trigonometry.sincos(from + delta)
-            arc(x, y, a, b, 4 / 3 * Trigonometry.tan(rest / 4), u)
+            let (b, a) = Maths.sincos(from + delta)
+            arc(x, y, a, b, 4 / 3 * Maths.tan(rest / 4), u)
         }
     }
     fileprivate final func addArc(_ center: CGPoint, _ radius: CGFloat, _ start: CGFloat, _ end: CGFloat, _ clockwise: Bool, _ t: CGAffineTransform) {
@@ -296,8 +349,8 @@ extension CGPath {
         let d = radius * (lu * lv + dot) / cross.magnitude
         let p = CGPoint(x: a.x + ux / lu * d, y: a.y + uy / lu * d), side: CGFloat = cross > 0 ? 1 : -1
         let c = CGPoint(x: p.x - uy / lu * radius * side, y: p.y + ux / lu * radius * side)
-        let turn = Trigonometry.atan2(-cross, -dot)
-        let from = Trigonometry.atan2(p.y - c.y, p.x - c.x)
+        let turn = Maths.atan2(-cross, -dot)
+        let from = Maths.atan2(p.y - c.y, p.x - c.x)
         line(p.applying(t))
         addArc(c, radius, from, by: turn, t)
     }

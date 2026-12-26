@@ -140,7 +140,7 @@ public struct CGAffineTransform: Hashable, BitwiseCopyable, Sendable {
     @inlinable public init(scaleX x: CGFloat, y: CGFloat) { self.init(a: x, b: 0, c: 0, d: y, tx: 0, ty: 0) }
     /// Turns counter-clockwise where y points up.
     public init(rotationAngle angle: CGFloat) {
-        let (s, c) = Trigonometry.sincos(angle)
+        let (s, c) = Maths.sincos(angle)
         self.init(a: c, b: s, c: -s, d: c, tx: 0, ty: 0)
     }
 
@@ -160,8 +160,28 @@ public struct CGAffineTransform: Hashable, BitwiseCopyable, Sendable {
     }
 }
 
+/// What a transform does, one thing after the other: scale, slant, turn and move.
+public struct CGAffineTransformComponents: Equatable, Sendable {
+    public var scale: CGSize, horizontalShear: CGFloat, rotation: CGFloat, translation: CGVector
+    public init(scale: CGSize = CGSize(width: 1, height: 1), horizontalShear: CGFloat = 0, rotation: CGFloat = 0, translation: CGVector = .zero) {
+        self.scale = scale; self.horizontalShear = horizontalShear; self.rotation = rotation; self.translation = translation
+    }
+}
+extension CGAffineTransform {
+    public init(_ c: CGAffineTransformComponents) {
+        let (s, k) = Maths.sincos(c.rotation), x = c.scale.width, y = c.scale.height, h = c.horizontalShear
+        self.init(a: x * k, b: x * s, c: y * (h * k - s), d: y * (h * s + k), tx: c.translation.dx, ty: c.translation.dy)
+    }
+    /// Mirrored ones have a negative width.
+    public func decomposed() -> CGAffineTransformComponents {
+        let area = a * d - b * c, x = (a * a + b * b).squareRoot() * (area < 0 ? -1 : 1), y = x == 0 ? (c * c + d * d).squareRoot() : area / x
+        let turn = x == 0 ? Maths.atan2(-c, d) : Maths.atan2(b / x, a / x)
+        return CGAffineTransformComponents(scale: CGSize(width: x, height: y), horizontalShear: area == 0 ? 0 : (a * c + b * d) / area, rotation: turn, translation: CGVector(dx: tx, dy: ty))
+    }
+}
+
 /// Functions that Embedded Swift leaves to a C library.
-enum Trigonometry {
+enum Maths {
     static func sincos(_ angle: Double) -> (sin: Double, cos: Double) {
         let quarter = (angle * (2 / Double.pi)).rounded()
         guard quarter.magnitude < 1e9 else { return (0, 1) }
@@ -196,20 +216,28 @@ enum Trigonometry {
         return y < 0 ? -a : a
     }
 
-    /// `x` to the power of `p`, for `x` not less than zero.
-    static func power(_ x: Double, _ p: Double) -> Double {
-        if x <= 0 { return p == 0 ? 1 : 0 }
+    /// The logarithm to base 2 of a number that is more than zero.
+    static func log2(_ x: Double) -> Double {
+        if x <= 0 { return -.infinity }
         var m = x.significand, e = Double(x.exponent)
         if m > 2.0.squareRoot() { m /= 2; e += 1 }
         let t = (m - 1) / (m + 1), z = t * t
         var log = 1.0 / 19
         for k in [17.0, 15, 13, 11, 9, 7, 5, 3, 1] { log = log * z + 1 / k }
+        return e + 2 * t * log * 1.4426950408889634
+    }
+    static func log(_ x: Double) -> Double { log2(x) * 0.6931471805599453 }
+    static func exp(_ x: Double) -> Double { exp2(x * 1.4426950408889634) }
+    static func exp2(_ all: Double) -> Double {
+        if all.isNaN { return all }
         // As a whole number of halvings or doublings, and the rest.
-        let all = (e + 2 * t * log * 1.4426950408889634) * p, whole = all.rounded()
+        let whole = all.rounded()
         guard whole.magnitude < 1000 else { return whole > 0 ? .infinity : 0 }
         let r = (all - whole) * 0.6931471805599453
         var v = 1.0
         for k in stride(from: 14.0, to: 0, by: -1) { v = 1 + v * r / k }
         return v * Double(sign: .plus, exponent: Int(whole), significand: 1)
     }
+    /// `x` to the power of `p`, for `x` not less than zero.
+    static func power(_ x: Double, _ p: Double) -> Double { x <= 0 ? p == 0 ? 1 : 0 : exp2(log2(x) * p) }
 }

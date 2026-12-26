@@ -15,6 +15,11 @@ let package = Package(
     targets: [
         .target(name: "Raster", dependencies: [.product(name: "SIMDKit", package: "swift-simd")], swiftSettings: settings),
         .target(name: "CG", dependencies: ["Raster", .product(name: "SIMDKit", package: "swift-simd")], swiftSettings: settings),
-        .testTarget(name: "CGTests", dependencies: ["CG", "Raster"], swiftSettings: settings),
+        // The same drawings with Apple's framework, to compare with.
+        .target(name: "Apple", path: "Tests/Apple"),
+        // The same file twice: once with Apple's framework, and once with this package.
+        .target(name: "AppleScenes", path: "Tests/AppleScenes", swiftSettings: [.define("APPLE"), .swiftLanguageMode(.v5)]),
+        .target(name: "OwnScenes", dependencies: ["CG"], path: "Tests/OwnScenes", swiftSettings: [.swiftLanguageMode(.v5)]),
+        .testTarget(name: "CGTests", dependencies: ["CG", "Raster", "Apple", "AppleScenes", "OwnScenes"], swiftSettings: settings),
     ]
 )
