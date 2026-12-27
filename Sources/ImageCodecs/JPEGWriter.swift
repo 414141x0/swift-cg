@@ -2,6 +2,7 @@
 // Writes JPEG pictures, with codes that are made for each of them.
 
 import PackedBits
+import Parallel
 import _Concurrency
 import ByteCodecs
 public import Raster
@@ -32,12 +33,12 @@ extension JPEG {
         guard let plan = Plan(image, quality) else { return [] }
         let n = min(plan.down, 24)
         if n < 4 { return encode(image, quality: quality, info) }
-        var strips = await inOrder(n) { Strip(image, plan, plan.down &* $0 / n..<plan.down &* ($0 &+ 1) / n) }
+        var strips = await (0..<n).concurrentMap { Strip(image, plan, plan.down &* $0 / n..<plan.down &* ($0 &+ 1) / n) }
         let codes = join(&strips), all = strips
         var starts = [0]
         for s in all { starts.append((starts.last! &+ s.count(codes)) & 7) }
         let places = starts
-        let parts = await inOrder(n) { all[$0].bytes(codes, after: $0 == 0 ? nil : all[$0 &- 1], at: places[$0], isLast: $0 == n &- 1) }
+        let parts = await (0..<n).concurrentMap { all[$0].bytes(codes, after: $0 == 0 ? nil : all[$0 &- 1], at: places[$0], isLast: $0 == n &- 1) }
         var out = plan.header(info, codes)
         out.reserveCapacity(out.count &+ parts.reduce(2) { $0 &+ $1.count })
         for p in parts { out += p }
@@ -315,15 +316,5 @@ extension JPEG {
             block.storeBytes(of: r[y] * factors[y] + 12_582_912, toByteOffset: y &* 32, as: Row.self)
             block.storeBytes(of: block.bytes.load(fromByteOffset: y &* 32, as: SIMD8<Int32>.self) &- 0x4B40_0000, toByteOffset: y &* 32, as: SIMD8<Int32>.self)
         }
-    }
-}
-
-/// Does all of it at once, and gives back what came out in its order.
-func inOrder<T: Sendable>(_ n: Int, _ work: @escaping @Sendable (Int) -> T) async -> [T] {
-    await withTaskGroup(of: (Int, T).self) { group in
-        for i in 0..<n { group.addTask { (i, work(i)) } }
-        var out = [T?](repeating: nil, count: n)
-        for await (i, t) in group { out[i] = t }
-        return out.compactMap { $0 }
     }
 }

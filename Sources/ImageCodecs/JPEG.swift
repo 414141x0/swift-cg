@@ -200,7 +200,9 @@ public enum JPEG {
                 p.width = (width &+ 7) / 8; p.height = (height &+ 7) / 8
                 for i in parts.indices { p.parts[i].width = (p.width &* parts[i].h &+ hMax &- 1) / hMax; p.parts[i].height = (p.height &* parts[i].v &+ vMax &- 1) / vMax }
             }
-            return Bitmap(width: p.width, height: p.height, pixels: colored(samples.span.bytes, p, rows: 0..<p.height))
+            var pixels = [UInt8](repeating: 0, count: p.width &* p.height &* 4)
+            do { var all = pixels.mutableSpan, to = all.mutableBytes; color(samples.span.bytes, p, rows: 0..<p.height, &to) }
+            return Bitmap(width: p.width, height: p.height, pixels: pixels)
         }
     }
 

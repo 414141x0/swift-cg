@@ -1,6 +1,7 @@
 // ImageCodecs/JPEGParallel.swift
 // One JPEG picture, read by several cores.
 
+import Parallel
 import _Concurrency
 public import ByteCodecs
 public import Raster
@@ -17,26 +18,17 @@ extension JPEG {
         guard let index = await Index(data, start, p, count: across &* down) else { return try decode(data.span) }
 
         // More than there are cores that are quick, so that nobody waits for long.
-        let bands = min(down / 2, 24)
-        let pieces = await withTaskGroup(of: (Int, [UInt8]).self) { group in
-            for i in 0..<bands {
-                let rows = down &* i / bands..<down &* (i &+ 1) / bands
-                group.addTask {
-                    var q = p
-                    // What is larger in the picture than in the file needs a look at its neighbours.
-                    let more = p.vMax == 1 ? rows : max(0, rows.lowerBound &- 1)..<min(down, rows.upperBound &+ 1), first = more.lowerBound &* across
-                    let start = index.mark(first, data.span, p)
-                    let samples = straight(data.span, start, p, rows: more, isSmall: false, &q.parts).0
-                    return (i, colored(samples.span.bytes, q, rows: rows.lowerBound &* 8 &* p.vMax..<min(p.height, rows.upperBound &* 8 &* p.vMax)))
-                }
-            }
-            var out = [[UInt8]](repeating: [], count: bands)
-            for await (i, piece) in group { out[i] = piece }
-            return out
+        let some = max(2, (down &+ 23) / 24), size = some &* 8 &* p.vMax &* p.width &* 4
+        var pixels = [UInt8](repeating: 0, count: p.width &* p.height &* 4), all = pixels.mutableSpan, bytes = all.mutableBytes
+        await bytes.concurrentForEach(partsOf: size) { place, to in
+            var q = p
+            let from = place.lowerBound / size &* some, rows = from..<min(down, from &+ some)
+            // What is larger in the picture than in the file needs a look at its neighbours.
+            let more = p.vMax == 1 ? rows : max(0, rows.lowerBound &- 1)..<min(down, rows.upperBound &+ 1), first = more.lowerBound &* across
+            let start = index.mark(first, data.span, p)
+            let samples = straight(data.span, start, p, rows: more, isSmall: false, &q.parts).0
+            color(samples.span.bytes, q, rows: rows.lowerBound &* 8 &* p.vMax..<min(p.height, rows.upperBound &* 8 &* p.vMax), &to)
         }
-        var pixels: [UInt8] = []
-        pixels.reserveCapacity(p.width &* p.height &* 4)
-        for piece in pieces { pixels += piece }
         return Bitmap(width: p.width, height: p.height, pixels: pixels)
     }
 
@@ -56,27 +48,20 @@ extension JPEG {
         init?(_ data: [UInt8], _ start: Int, _ p: Picture, count: Int) async {
             if p.interval > 0 { interval = p.interval; tracks = [Self.restarts(data.span, start, interval)]; return }
             let parts = 16, size = (data.count &- start) / parts
-            tracks = await withTaskGroup(of: (Int, Track).self) { group in
-                for i in 0..<parts {
-                    group.addTask {
-                        var m = Mark(at: start &+ i &* size), t = Track(), still = 0
-                        let span = data.span, steps = JPEG.steps(p.parts, 8), end = i == parts &- 1 ? .max : start &+ (i &+ 1) &* size
-                        t.marks.reserveCapacity(count / parts &* 2)
-                        // Not into the middle of a byte that is written as two.
-                        if i > 0, span[m.at] == 0, span[m.at &- 1] == 0xFF { m.at &+= 1 }
-                        while m.at < end, t.marks.count < count, still < 64 {
-                            let at = m.at
-                            t.marks.append(m); Self.pass(span, &m, p, steps)
-                            still = m.at == at ? still &+ 1 : 0
-                        }
-                        t.own = t.marks.count
-                        if i < parts &- 1 { for _ in 0..<Self.overlap { t.marks.append(m); Self.pass(span, &m, p, steps) } }
-                        return (i, t)
-                    }
+            tracks = await (0..<parts).concurrentMap { i in
+                var m = Mark(at: start &+ i &* size), t = Track(), still = 0
+                let span = data.span, steps = JPEG.steps(p.parts, 8), end = i == parts &- 1 ? .max : start &+ (i &+ 1) &* size
+                t.marks.reserveCapacity(count / parts &* 2)
+                // Not into the middle of a byte that is written as two.
+                if i > 0, span[m.at] == 0, span[m.at &- 1] == 0xFF { m.at &+= 1 }
+                while m.at < end, t.marks.count < count, still < 64 {
+                    let at = m.at
+                    t.marks.append(m); Self.pass(span, &m, p, steps)
+                    still = m.at == at ? still &+ 1 : 0
                 }
-                var out = [Track](repeating: Track(), count: parts)
-                for await (i, t) in group { out[i] = t }
-                return out
+                t.own = t.marks.count
+                if i < parts &- 1 { for _ in 0..<Self.overlap { t.marks.append(m); Self.pass(span, &m, p, steps) } }
+                return t
             }
             // Where two came by the same place, they agree from there on.
             let span = data.span

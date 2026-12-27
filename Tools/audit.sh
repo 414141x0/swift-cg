@@ -8,10 +8,10 @@ out=$(mktemp -d)
 trap "rm -rf '$out'" EXIT
 export SDKROOT=${SDKROOT:-$(xcrun --show-sdk-path)}
 flags=(-O -wmo -package-name swift_cg -parse-as-library -swift-version 6 -enable-experimental-feature Embedded
-       -enable-experimental-feature Lifetimes -strict-memory-safety -warnings-as-errors -I $out)
+       -enable-experimental-feature Lifetimes -enable-experimental-feature SafeInteropWrappers -strict-memory-safety -warnings-as-errors -I $out -I $root/.build/checkouts/swift-parallel/Sources/CParallel)
 # The packages this one stands on, where SwiftPM or a local copy has them.
 packages=($root/Packages $root/.build/checkouts)
-targets=(SIMDKit Raster CG PackedBits ByteCodecs ImageCodecs CGImageIO)
+targets=(SIMDKit Parallel Raster CG PackedBits ByteCodecs ImageCodecs CGImageIO)
 failed=0
 for m in $targets; do
     sources=($root/Sources/$m(N) $^packages/*/Sources/$m(N))

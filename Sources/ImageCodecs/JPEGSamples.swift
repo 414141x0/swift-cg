@@ -193,11 +193,9 @@ extension JPEG {
         return ((y &+ v &+ high(wv &* 26345)).limited, (y &- v &+ high(wu &* -22554 &+ wv &* 18734)).limited, (y &+ u &+ u &+ high(wu &* -14942)).limited)
     }
 
-    /// Some rows of pixels.
-    static func colored(_ samples: RawSpan, _ picture: borrowing Picture, rows: Range<Int>) -> [UInt8] {
+    /// Writes some rows of pixels.
+    static func color(_ samples: RawSpan, _ picture: borrowing Picture, rows: Range<Int>, _ to: inout MutableRawSpan) {
         let width = picture.width, hMax = picture.hMax, vMax = picture.vMax, isRGB = picture.isRGB, adobe = picture.adobe, parts = picture.parts
-        // There may be up to seven pixels too many at the end of a row, which the next one writes over.
-        var out = [UInt8](repeating: 255, count: (width &* rows.count &+ 8) &* 4), span = out.mutableSpan, to = span.mutableBytes
         let n = parts.count, full = (width &+ 31) & ~15
         // Each has a row to be made larger in, unless it is as large as the picture already.
         var wide = [UInt8](repeating: 0, count: full &* n), line = [Int16](repeating: 0, count: width &+ 48)
@@ -228,11 +226,13 @@ extension JPEG {
                     r = share(r); g = share(g); l = share(l)
                 }
                 let rg = SIMD8<UInt16>(truncatingIfNeeded: r | g &<< 8), la = SIMD8<UInt16>(truncatingIfNeeded: l) | 0xFF00
-                to.storeBytes(of: SIMD16<UInt16>(rg[0], la[0], rg[1], la[1], rg[2], la[2], rg[3], la[3], rg[4], la[4], rg[5], la[5], rg[6], la[6], rg[7], la[7]), toByteOffset: ((y &- rows.lowerBound) &* width &+ x) &* 4, as: SIMD16<UInt16>.self)
+                let eight = SIMD16<UInt16>(rg[0], la[0], rg[1], la[1], rg[2], la[2], rg[3], la[3], rg[4], la[4], rg[5], la[5], rg[6], la[6], rg[7], la[7])
+                // There may be up to seven pixels too many at the end of a row, which the next one writes over, if there is one.
+                let place = ((y &- rows.lowerBound) &* width &+ x) &* 4
+                if place &+ 32 <= to.byteCount { to.storeBytes(of: eight, toByteOffset: place, as: SIMD16<UInt16>.self) }
+                else { for i in 0..<(to.byteCount &- place) / 2 { to.storeBytes(of: eight[i], toByteOffset: place &+ i &* 2, as: UInt16.self) } }
                 x &+= 8
             }
         }
-        out.removeLast(32)
-        return out
     }
 }

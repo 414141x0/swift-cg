@@ -14,13 +14,16 @@ let package = Package(
         .library(name: "ImageCodecs", targets: ["ImageCodecs"]),
         .library(name: "CGImageIO", targets: ["CGImageIO"]),
     ],
-    dependencies: [.package(url: "https://github.com/414141x0/swift-simd.git", from: "0.2.0")],
+    dependencies: [
+        .package(url: "https://github.com/414141x0/swift-parallel.git", from: "0.1.1"),
+        .package(url: "https://github.com/414141x0/swift-simd.git", from: "0.4.1"),
+    ],
     targets: [
         .target(name: "Raster", dependencies: [.product(name: "SIMDKit", package: "swift-simd")], swiftSettings: settings),
         .target(name: "CG", dependencies: ["Raster", .product(name: "SIMDKit", package: "swift-simd")], swiftSettings: settings),
         .target(name: "PackedBits", swiftSettings: settings),
         .target(name: "ByteCodecs", dependencies: ["PackedBits", "Raster"], swiftSettings: settings),
-        .target(name: "ImageCodecs", dependencies: ["ByteCodecs", "PackedBits", "Raster", .product(name: "SIMDKit", package: "swift-simd")], swiftSettings: settings),
+        .target(name: "ImageCodecs", dependencies: ["ByteCodecs", "PackedBits", "Raster", .product(name: "Parallel", package: "swift-parallel"), .product(name: "SIMDKit", package: "swift-simd")], swiftSettings: settings),
         .target(name: "CGImageIO", dependencies: ["ImageCodecs", "ByteCodecs", "Raster", "CG"], swiftSettings: settings),
         // The same drawings with Apple's framework, to compare with.
         .target(name: "Apple", path: "Tests/Apple"),

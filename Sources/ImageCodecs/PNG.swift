@@ -2,6 +2,7 @@
 // Reads PNG pictures of every kind, also those that move, and writes them.
 
 public import ByteCodecs
+import Parallel
 public import Raster
 import SIMDKit
 
@@ -439,7 +440,7 @@ public struct PNG: Sendable {
             // What each one packs has to be long enough, since nobody sees what the others have.
             let n = min(height, (height &* width &* size) &>> 19, 32)
             if n < 2 { return file(info, effort) }
-            let parts = await inOrder(n) { i in
+            let parts = await (0..<n).concurrentMap { i in
                 let raw = filtered(height &* i / n..<height &* (i &+ 1) / n)
                 return (chunk: chunk(0x4944_4154, (i == 0 ? [0x78, 0xDA] : []) + Deflate.raw(raw, effort, isLast: i == n &- 1)), sum: Checksum.adler32(raw), count: raw.count)
             }

@@ -1,6 +1,6 @@
 # swift-cg
 
-2D drawing on the processor with the API of Core Graphics, and the files that pictures come in: paths and what they have in common, strokes, clips, gradients, shadows, patterns, images, layers and blend modes, into bitmaps with 8, 16 or 32 bits for each number. Written from scratch in memory-safe Swift, works in Embedded Swift, and depends on nothing but [swift-simd](https://github.com/414141x0/swift-simd).
+2D drawing on the processor with the API of Core Graphics, and the files that pictures come in: paths and what they have in common, strokes, clips, gradients, shadows, patterns, images, layers and blend modes, into bitmaps with 8, 16 or 32 bits for each number. Written from scratch in memory-safe Swift, works in Embedded Swift, and depends on nothing but [swift-simd](https://github.com/414141x0/swift-simd) and [swift-parallel](https://github.com/414141x0/swift-parallel).
 
 ```swift
 import CG
