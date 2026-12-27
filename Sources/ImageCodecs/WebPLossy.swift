@@ -2,6 +2,7 @@
 // The lossy half of WebP, which is a single picture of the film format VP8 (RFC 6386).
 
 import ByteCodecs
+import _Concurrency
 
 extension WebP {
     /// Bits of which each says how likely it was, all in one number.
@@ -139,11 +140,19 @@ extension WebP {
     struct Planes: Sendable {
         let width: Int, height: Int, across: Int
         /// The first row of units there is.
-        let top: Int
+        private(set) var top: Int
         var y: [UInt8], u: [UInt8], v: [UInt8]
         init(_ w: Int, _ h: Int, _ rows: Range<Int>) {
             width = w; height = h; across = (w &+ 15) / 16; top = rows.lowerBound
             y = [UInt8](repeating: 0, count: across &* rows.count &* 256 &+ 16); u = [UInt8](repeating: 0, count: across &* rows.count &* 64 &+ 16); v = u
+        }
+        /// Goes on so that `row` is the first one. Of what there was, only that row is kept.
+        mutating func move(to row: Int) {
+            let from = (row &- top) &* across &* 64, n = across &* 64
+            if from == 0 { return }
+            for i in 0..<n &* 4 { y[i] = y[from &* 4 &+ i] }
+            for i in 0..<n { u[i] = u[from &+ i]; v[i] = v[from &+ i] }
+            top = row
         }
     }
 
@@ -166,7 +175,7 @@ extension WebP {
         private var level = 0, sharpness = 0, forKind = 0, forSmall = 0, steps = InlineArray<4, Steps>(repeating: Steps()), odds: [UInt8] = [], skipOdds: UInt8 = 0
         /// Where the numbers of the blocks are, and where to go on in each part and in what is said about the units.
         private var ranges: [Range<Int>] = [], places: [LikelyBits.Place] = [], place = LikelyBits.Place(), first: Int
-        fileprivate private(set) var row: Row
+        private var row: Row
 
         init(_ d: Span<UInt8>) throws(CodecError) {
             (width, height) = try size(lossy: d)
@@ -219,82 +228,79 @@ extension WebP {
             places = [LikelyBits.Place](repeating: LikelyBits.Place(), count: parts); place = b.place
         }
 
-        /// Reads the next row. What is to be softened afterwards is in `row`.
-        mutating func read(_ y: Int, _ d: Span<UInt8>, _ out: inout Planes) throws(CodecError) {
+        /// Reads the next row.
+        /// - Parameter from: Where it goes in `units`, and, 400 times as far, in `numbers`.
+        fileprivate mutating func read(_ y: Int, _ d: Span<UInt8>, _ units: inout [Unit], _ numbers: inout [Int16], _ from: Int) throws(CodecError) {
             let part = y & (places.count &- 1), modes = WebP.modes
             var b = LikelyBits(d.extracting(10..<10 &+ first).bytes, place), bits = LikelyBits(d.extracting(ranges[part]).bytes, places[part])
+            var numbers = numbers.mutableSpan
             // What is above and to the left counts for how likely everything is.
-            row.start(y)
+            row.start()
             for x in 0..<across {
                 var unit = Unit()
                 if hasMap { unit.segment = b.next(mapOdds[0]) ? 2 &+ b.bit(mapOdds[2]) : b.bit(mapOdds[1]) }
                 var isEmpty = skipOdds > 0 && b.next(skipOdds)
                 unit.readModes(&b, modes.span, &row, x)
                 let s = steps[unit.segment]
-                if isEmpty { row.skip(x, isSmall: unit.isSmall) } else { isEmpty = !row.read(&bits, odds.span, x, isSmall: unit.isSmall, s.small, s.second, s.color) }
+                if isEmpty { row.skip(x, isSmall: unit.isSmall) } else { isEmpty = !row.read(&bits, odds.span, x, &unit, s, &numbers, (from &+ x) &* 400) }
                 var l = hasSegments ? (isWhole ? strength[unit.segment] : strength[unit.segment] &+ level) : level
                 l = min(max(l &+ forKind &+ (unit.isSmall ? forSmall : 0), 0), 63)
-                row.filters[x] = Filter(level: l, sharpness: sharpness, isInside: unit.isSmall || !isEmpty)
-                row.draw(unit, x, y, &out)
+                unit.filter = Filter(level: l, sharpness: sharpness, isInside: unit.isSmall || !isEmpty)
+                units[from &+ x] = unit
             }
             places[part] = bits.place; place = b.place
             if b.isShort || bits.isShort { throw .damaged }
-            row.keep(y, out)
         }
     }
 
     static func planes(_ d: Span<UInt8>) throws(CodecError) -> Planes {
-        var units = try Units(d), out = Planes(units.width, units.height, 0..<units.down)
-        for y in 0..<units.down { try units.read(y, d, &out); soften(&out, y, units.row.filters.span, isSimple: units.isSimple) }
+        var units = try Units(d), out = Planes(units.width, units.height, 0..<units.down), blocks = Blocks(units.across), brush = Brush(units.across)
+        for y in 0..<units.down { try units.read(y, d, &blocks.units, &blocks.numbers, 0); brush.draw(blocks.units.span, &blocks.numbers, 0, y, &out, isSimple: units.isSimple) }
         return out
     }
-    private static func soften(_ p: inout Planes, _ y: Int, _ filters: Span<Filter>, isSimple: Bool) {
-        for x in filters.indices where filters[x].limit > 0 { filters[x].apply(&p, x, y, isSimple: isSimple) }
-    }
 
-    // MARK: - Two at a time
+    // MARK: - Several at a time
 
-    /// The same picture as `colored(planes(d), opacity)`. While one task reads some rows, another one finishes those before them.
+    /// The same picture as `colored(planes(d), opacity)`. While one task reads the numbers of some rows, another one draws those before them, and
+    /// others give colours to what is drawn already.
     static func pixels(concurrently d: [UInt8], _ range: Range<Int>, _ opacity: [UInt8]) async throws(CodecError) -> [UInt8] {
-        var units = try Units(d.span.extracting(range)), last: Rows?
-        let end = Finish(units.width, units.height), some = 8
-        for from in stride(from: 0, to: units.down, by: some) {
-            let rows = from..<min(from &+ some, units.down)
-            let before = last
-            async let done: Void = end.add(before)
-            // Room for the row above, which is still to change when the one below is softened.
-            var next = Rows(rows: rows, planes: Planes(units.width, units.height, max(0, from &- 1)..<rows.upperBound), filters: [], isSimple: units.isSimple, isLast: rows.upperBound == units.down)
-            var error: CodecError?
-            do throws(CodecError) { for y in rows { try units.read(y, d.span.extracting(range), &next.planes); next.filters += units.row.filters } } catch let e { error = e }
-            await done
-            if let error { throw error }
-            last = next
-        }
-        await end.add(last)
-        return covered(await end.pixels, opacity)
-    }
-    /// Some rows of units that aren't finished.
-    fileprivate struct Rows: Sendable { var rows: Range<Int>, planes: Planes, filters: [Filter], isSimple: Bool, isLast: Bool }
-
-    private actor Finish {
-        private(set) var pixels: [UInt8]
-        private var before: Planes?
-        init(_ w: Int, _ h: Int) { pixels = [UInt8](repeating: 255, count: (w &* h &+ 8) &* 4) }
-        func add(_ r: Rows?) {
-            guard var r else { return }
-            let from = r.rows.lowerBound, n = r.planes.across &* 64
-            if let p = before {
-                // The last row of those before.
-                let at = (from &- 1 &- p.top) &* n
-                for i in 0..<n &* 4 { r.planes.y[i] = p.y[at &* 4 &+ i] }
-                for i in 0..<n { r.planes.u[i] = p.u[at &+ i]; r.planes.v[i] = p.v[at &+ i] }
+        let first = try Units(d.span.extracting(range)), some = 8, down = first.down, across = first.across
+        let result = await withTaskGroup(of: (Int, [UInt8]).self) { group -> Result<[UInt8], CodecError> in
+            var units = first, last: (rows: Range<Int>, blocks: Blocks)?
+            let easel = Easel(units, rows: some)
+            for from in stride(from: 0, through: (down &- 1) / some &* some &+ some, by: some) {
+                let rows = min(from, down)..<min(from &+ some, down), before = last
+                async let drawn = easel.draw(before?.rows ?? 0..<0, before?.blocks)
+                var next = Blocks(rows.count &* across), error: CodecError?
+                do throws(CodecError) { for y in rows { try units.read(y, d.span.extracting(range), &next.units, &next.numbers, (y &- from) &* across) } } catch let e { error = e }
+                let planes = await drawn
+                if let error { return .failure(error) }
+                if let planes, let r = before?.rows {
+                    // The last lines wait until those below are there.
+                    let lines = max(0, r.lowerBound &* 16 &- 8)..<(r.upperBound == down ? planes.height : r.upperBound &* 16 &- 8)
+                    group.addTask { (r.lowerBound, piece(planes, lines)) }
+                }
+                last = (rows, next)
             }
-            let across = r.planes.across
-            for y in r.rows { WebP.soften(&r.planes, y, r.filters.span.extracting((y &- from) &* across..<(y &- from &+ 1) &* across), isSimple: r.isSimple) }
-            // The last lines wait until those below are there.
-            var s = pixels.mutableSpan, to = s.mutableBytes
-            WebP.colored(r.planes, max(0, from &* 16 &- 8)..<(r.isLast ? r.planes.height : r.rows.upperBound &* 16 &- 8), &to)
-            before = r.planes
+            var pieces = [[UInt8]](repeating: [], count: down)
+            for await (i, p) in group { pieces[i] = p }
+            var out: [UInt8] = []
+            out.reserveCapacity(first.width &* first.height &* 4 &+ 32)
+            for p in pieces where !p.isEmpty { out.append(contentsOf: p[..<(p.count &- 32)]) }
+            return .success(out)
+        }
+        return covered(try result.get(), opacity)
+    }
+    private actor Easel {
+        /// Room for the row above too, which still changes when the one below is softened.
+        private var planes: Planes, brush: Brush
+        private let isSimple: Bool
+        init(_ u: Units, rows: Int) { planes = Planes(u.width, u.height, 0..<rows &+ 1); brush = Brush(u.across); isSimple = u.isSimple }
+        func draw(_ rows: Range<Int>, _ blocks: Blocks?) -> Planes? {
+            guard var blocks else { return nil }
+            planes.move(to: max(0, rows.lowerBound &- 1))
+            for y in rows { brush.draw(blocks.units.span, &blocks.numbers, (y &- rows.lowerBound) &* planes.across, y, &planes, isSimple: isSimple) }
+            return planes
         }
     }
 
@@ -305,6 +311,9 @@ extension WebP {
         var segment = 0, isSmall = false, bright = 0, color = 0
         /// The same for each block of 4 × 4, if those have ways of their own.
         var small = InlineArray<16, UInt8>(repeating: 0)
+        /// Up to where each block has numbers: sixteen of the brightness, and four for each colour.
+        var ends = InlineArray<24, UInt8>(repeating: 0)
+        var filter = Filter(level: 0, sharpness: 0, isInside: false)
 
         // 0 is the average, 1 a slope, 2 what is above and 3 what is to the left.
         @_lifetime(b: copy b)
@@ -327,23 +336,70 @@ extension WebP {
         }
     }
 
-    /// What is kept from one unit to the next, and from one row to the one below.
+    /// Some units as they were read: what they are, and 400 numbers for each, sixteen for each block and for the averages. All are zero where nothing was read.
+    fileprivate struct Blocks: Sendable {
+        var units: [Unit], numbers: [Int16]
+        init(_ n: Int) { units = [Unit](repeating: Unit(), count: n); numbers = [Int16](repeating: 0, count: n &* 400) }
+    }
+
+    /// What was read counts for how likely things are in the next unit and in the row below.
     fileprivate struct Row: Sendable {
-        var modesAbove: [UInt8], modesLeft = InlineArray<4, UInt8>(repeating: 0), filters: [Filter]
+        var modesAbove: [UInt8], modesLeft = InlineArray<4, UInt8>(repeating: 0)
         /// Whether blocks nearby had any numbers: four of the brightness, two for each colour, and one of the averages.
         private var someAbove: [UInt8], someLeft = InlineArray<9, UInt8>(repeating: 0)
-        /// The numbers of a unit, sixteen for each block, and up to where there are any.
-        private var numbers = [Int16](repeating: 0, count: 400), ends = InlineArray<24, Int>(repeating: 0)
-        /// The last lines of the row above, before they were filtered. There is one pixel more to the left, and four to the right.
-        private var y: [UInt8], u: [UInt8], v: [UInt8]
 
-        init(_ across: Int) {
-            modesAbove = [UInt8](repeating: 0, count: across &* 4); filters = [Filter](repeating: Filter(level: 0, sharpness: 0, isInside: false), count: across)
-            someAbove = [UInt8](repeating: 0, count: across &* 9)
-            y = [UInt8](repeating: 127, count: across &* 16 &+ 21); u = [UInt8](repeating: 127, count: across &* 8 &+ 9); v = u
+        init(_ across: Int) { modesAbove = [UInt8](repeating: 0, count: across &* 4); someAbove = [UInt8](repeating: 0, count: across &* 9) }
+        mutating func start() { modesLeft = InlineArray(repeating: 0); someLeft = InlineArray(repeating: 0) }
+
+        mutating func skip(_ x: Int, isSmall: Bool) {
+            for i in 0..<(isSmall ? 8 : 9) { someAbove[x &* 9 &+ i] = 0; someLeft[i] = 0 }
         }
-        mutating func start(_ y: Int) { modesLeft = InlineArray(repeating: 0); someLeft = InlineArray(repeating: 0) }
-        mutating func keep(_ row: Int, _ p: borrowing Planes) {
+
+        /// Reads the numbers of a unit. Returns whether there are any.
+        @_lifetime(b: copy b)
+        mutating func read(_ b: inout LikelyBits, _ odds: Span<UInt8>, _ x: Int, _ unit: inout Unit, _ steps: Steps, _ out: inout MutableSpan<Int16>, _ to: Int) -> Bool {
+            var first = 0, kind = 3, any = false, left = someLeft, all = someAbove.mutableSpan, above = all._mutatingExtracting(x &* 9..<x &* 9 &+ 9)
+            if !unit.isSmall {
+                // The averages of all blocks are written like a block of their own.
+                let n = b.numbers(odds, 1, Int(above[8] &+ left[8]), steps.second, 0, &out, to &+ 384)
+                if n > 0 { WebP.averages(&out, to) }
+                above[8] = n > 0 ? 1 : 0; left[8] = above[8]
+                first = 1; kind = 0
+            }
+            for i in 0..<16 {
+                let a = i & 3, l = i &>> 2, n = b.numbers(odds, kind, Int(above[a] &+ left[l]), steps.small, first, &out, to &+ i &* 16)
+                above[a] = n > first ? 1 : 0; left[l] = above[a]
+                unit.ends[i] = n > 1 ? UInt8(truncatingIfNeeded: n) : out[to &+ i &* 16] != 0 ? 1 : 0
+                if unit.ends[i] > 0 { any = true }
+            }
+            for i in 16..<24 {
+                // Two by two for each colour.
+                let from = 4 &+ (i &- 16) &>> 2 &* 2, a = from &+ i & 1, l = from &+ (i &>> 1) & 1, n = b.numbers(odds, 2, Int(above[a] &+ left[l]), steps.color, 0, &out, to &+ i &* 16)
+                above[a] = n > 0 ? 1 : 0; left[l] = above[a]
+                unit.ends[i] = n > 1 ? UInt8(truncatingIfNeeded: n) : out[to &+ i &* 16] != 0 ? 1 : 0
+                if unit.ends[i] > 0 { any = true }
+            }
+            someLeft = left
+            return any
+        }
+    }
+
+    // MARK: - Pixels
+
+    /// Makes pixels of what was read, row by row.
+    fileprivate struct Brush: Sendable {
+        /// The last lines of the row above, before they were softened. There is one pixel more to the left, and four to the right.
+        private var y: [UInt8], u: [UInt8], v: [UInt8]
+        init(_ across: Int) { y = [UInt8](repeating: 127, count: across &* 16 &+ 21); u = [UInt8](repeating: 127, count: across &* 8 &+ 9); v = u }
+
+        /// Draws a row, softens it, and clears its numbers.
+        mutating func draw(_ units: Span<Unit>, _ numbers: inout [Int16], _ from: Int, _ row: Int, _ p: inout Planes, isSimple: Bool) {
+            var numbers = numbers.mutableSpan
+            for x in 0..<p.across { draw(units[from &+ x], &numbers, (from &+ x) &* 400, x, row, &p) }
+            keep(row, p)
+            for x in 0..<p.across where units[from &+ x].filter.limit > 0 { units[from &+ x].filter.apply(&p, x, row, isSimple: isSimple) }
+        }
+        private mutating func keep(_ row: Int, _ p: borrowing Planes) {
             let w = p.across &* 16, row = row &- p.top, from = (row &* 16 &+ 15) &* w, half = (row &* 8 &+ 7) &* w / 2
             y[0] = 129; u[0] = 129; v[0] = 129
             for x in 0..<w { y[x &+ 1] = p.y[from &+ x] }
@@ -351,56 +407,9 @@ extension WebP {
             for x in 0..<4 { y[w &+ 1 &+ x] = y[w] }
         }
 
-        mutating func skip(_ x: Int, isSmall: Bool) {
-            for i in 0..<(isSmall ? 8 : 9) { someAbove[x &* 9 &+ i] = 0; someLeft[i] = 0 }
-            ends = InlineArray(repeating: 0)
-        }
-
-        /// Reads the numbers of a unit. Returns whether there are any.
-        @_lifetime(b: copy b)
-        mutating func read(_ b: inout LikelyBits, _ odds: Span<UInt8>, _ x: Int, isSmall: Bool, _ small: SIMD2<Int32>, _ second: SIMD2<Int32>, _ color: SIMD2<Int32>) -> Bool {
-            var first = 0, kind = 3, any = false
-            let at = x &* 9
-            var left = someLeft, upTo = InlineArray<24, Int>(repeating: 0)
-            do {
-                var own: [Int16] = []
-                swap(&own, &numbers)
-                defer { swap(&own, &numbers) }
-                var out = own.mutableSpan, all = someAbove.mutableSpan, above = all._mutatingExtracting(at..<at &+ 9)
-                if !isSmall {
-                    // The averages of all blocks are written like a block of their own.
-                    let n = b.numbers(odds, 1, Int(above[8] &+ left[8]), second, 0, &out, 384)
-                    if n > 0 { WebP.averages(&out) }
-                    above[8] = n > 0 ? 1 : 0; left[8] = above[8]
-                    first = 1; kind = 0
-                }
-                for i in 0..<16 {
-                    let a = i & 3, l = i &>> 2, n = b.numbers(odds, kind, Int(above[a] &+ left[l]), small, first, &out, i &* 16)
-                    above[a] = n > first ? 1 : 0; left[l] = above[a]
-                    upTo[i] = n > 1 ? n : out[i &* 16] != 0 ? 1 : 0
-                    if upTo[i] > 0 { any = true }
-                }
-                for i in 16..<24 {
-                    // Two by two for each colour.
-                    let from = 4 &+ (i &- 16) &>> 2 &* 2, a = from &+ i & 1, l = from &+ (i &>> 1) & 1, n = b.numbers(odds, 2, Int(above[a] &+ left[l]), color, 0, &out, i &* 16)
-                    above[a] = n > 0 ? 1 : 0; left[l] = above[a]
-                    upTo[i] = n > 1 ? n : out[i &* 16] != 0 ? 1 : 0
-                    if upTo[i] > 0 { any = true }
-                }
-            }
-            someLeft = left; ends = upTo
-            return any
-        }
-
-        // MARK: - Pixels
-
         /// Fills a unit, and adds the differences.
-        mutating func draw(_ unit: borrowing Unit, _ x: Int, _ row: Int, _ p: inout Planes) {
+        private func draw(_ unit: borrowing Unit, _ all: inout MutableSpan<Int16>, _ n: Int, _ x: Int, _ row: Int, _ p: inout Planes) {
             let w = p.across &* 16, place = row &- p.top
-            var own: [Int16] = []
-            swap(&own, &numbers)
-            defer { swap(&own, &numbers) }
-            var all = own.mutableSpan
             do {
                 var s = p.y.mutableSpan, to = s.mutableBytes
                 let at = (place &* w &+ x) &* 16, above = y.span
@@ -417,29 +426,29 @@ extension WebP {
                             e[4 &+ k] = if isAbove { Int32(above[line &+ k]) } else if k == 0, x == 0, bx == 0 { 129 } else { Int32(to.bytes.load(fromByteOffset: o &- w &+ k &- 1, as: UInt8.self)) }
                         }
                         WebP.fill(&to, o, w, Int(unit.small[i]), e)
-                        WebP.add(&all, i &* 16, ends[i], &to, o, w)
+                        WebP.add(&all, n &+ i &* 16, unit.ends[i], &to, o, w)
                     }
                 } else {
                     WebP.fill(&to, at, w, 16, unit.bright, above, x, row)
-                    for i in 0..<16 { WebP.add(&all, i &* 16, ends[i], &to, at &+ ((i &>> 2) &* w &+ i & 3) &* 4, w) }
+                    for i in 0..<16 { WebP.add(&all, n &+ i &* 16, unit.ends[i], &to, at &+ ((i &>> 2) &* w &+ i & 3) &* 4, w) }
                 }
             }
             let at = (place &* w / 2 &+ x) &* 8
-            do { var s = p.u.mutableSpan, to = s.mutableBytes; WebP.fill(&to, at, w / 2, 8, unit.color, u.span, x, row); for i in 0..<4 { WebP.add(&all, (16 &+ i) &* 16, ends[16 &+ i], &to, at &+ ((i &>> 1) &* w / 2 &+ i & 1) &* 4, w / 2) } }
-            do { var s = p.v.mutableSpan, to = s.mutableBytes; WebP.fill(&to, at, w / 2, 8, unit.color, v.span, x, row); for i in 0..<4 { WebP.add(&all, (20 &+ i) &* 16, ends[20 &+ i], &to, at &+ ((i &>> 1) &* w / 2 &+ i & 1) &* 4, w / 2) } }
+            do { var s = p.u.mutableSpan, to = s.mutableBytes; WebP.fill(&to, at, w / 2, 8, unit.color, u.span, x, row); for i in 0..<4 { WebP.add(&all, n &+ (16 &+ i) &* 16, unit.ends[16 &+ i], &to, at &+ ((i &>> 1) &* w / 2 &+ i & 1) &* 4, w / 2) } }
+            do { var s = p.v.mutableSpan, to = s.mutableBytes; WebP.fill(&to, at, w / 2, 8, unit.color, v.span, x, row); for i in 0..<4 { WebP.add(&all, n &+ (20 &+ i) &* 16, unit.ends[20 &+ i], &to, at &+ ((i &>> 1) &* w / 2 &+ i & 1) &* 4, w / 2) } }
         }
     }
 
     /// From what the averages were written as to the averages themselves, each at its block.
-    private static func averages(_ n: inout MutableSpan<Int16>) {
+    private static func averages(_ n: inout MutableSpan<Int16>, _ at: Int) {
         var r = InlineArray<4, SIMD4<Int32>>(repeating: .zero)
-        for y in 0..<4 { for x in 0..<4 { r[y][x] = Int32(n[384 &+ y &* 4 &+ x]); n[384 &+ y &* 4 &+ x] = 0 } }
+        for y in 0..<4 { for x in 0..<4 { r[y][x] = Int32(n[at &+ 384 &+ y &* 4 &+ x]); n[at &+ 384 &+ y &* 4 &+ x] = 0 } }
         for round in 0..<2 {
             let a = r[0] &+ r[3], b = r[1] &+ r[2], c = r[1] &- r[2], d = r[0] &- r[3]
             r = turned([a &+ b, d &+ c, a &- b, d &- c])
             if round == 0 { r[0] &+= 3 }
         }
-        for y in 0..<4 { for x in 0..<4 { n[(y &* 4 &+ x) &* 16] = Int16(truncatingIfNeeded: r[y][x] &>> 3) } }
+        for y in 0..<4 { for x in 0..<4 { n[at &+ (y &* 4 &+ x) &* 16] = Int16(truncatingIfNeeded: r[y][x] &>> 3) } }
     }
     @inline(__always) private static func turned(_ r: InlineArray<4, SIMD4<Int32>>) -> InlineArray<4, SIMD4<Int32>> {
         [SIMD4(r[0].x, r[1].x, r[2].x, r[3].x), SIMD4(r[0].y, r[1].y, r[2].y, r[3].y), SIMD4(r[0].z, r[1].z, r[2].z, r[3].z), SIMD4(r[0].w, r[1].w, r[2].w, r[3].w)]
@@ -447,7 +456,7 @@ extension WebP {
 
     /// Adds the differences of a block, and clears its numbers.
     @inline(__always)
-    private static func add(_ n: inout MutableSpan<Int16>, _ from: Int, _ end: Int, _ to: inout MutableRawSpan, _ at: Int, _ stride: Int) {
+    private static func add(_ n: inout MutableSpan<Int16>, _ from: Int, _ end: UInt8, _ to: inout MutableRawSpan, _ at: Int, _ stride: Int) {
         if end == 0 { return }
         var r = InlineArray<4, SIMD4<Int32>>(repeating: .zero)
         if end == 1 { r = InlineArray(repeating: SIMD4(repeating: (Int32(n[from]) &+ 4) &>> 3)); n[from] = 0 } else {
@@ -629,10 +638,15 @@ extension WebP {
     /// The pixels, with colours that go smoothly from one to the next. The numbers are those of the reference decoder.
     /// - Parameter opacity: One byte for each pixel, if there is any.
     static func colored(_ p: borrowing Planes, _ opacity: [UInt8]) -> [UInt8] {
-        // The last ones of a line are written together with some that are written over later.
-        var out = [UInt8](repeating: 255, count: (p.width &* p.height &+ 8) &* 4)
-        do { var o = out.mutableSpan, to = o.mutableBytes; colored(p, 0..<p.height, &to) }
+        var out = piece(p, 0..<p.height)
+        out.removeLast(32)
         return covered(out, opacity)
+    }
+    /// Some lines, with 32 bytes more: the last ones of a line are written together with some that are written over later.
+    private static func piece(_ p: borrowing Planes, _ lines: Range<Int>) -> [UInt8] {
+        var out = [UInt8](repeating: 255, count: (p.width &* lines.count &+ 8) &* 4)
+        do { var o = out.mutableSpan, to = o.mutableBytes; colored(p, lines, &to) }
+        return out
     }
     private static func colored(_ p: borrowing Planes, _ rows: Range<Int>, _ to: inout MutableRawSpan) {
         let w = p.width, h = p.height, half = (w &+ 1) / 2, stride = p.across &* 8, second = w &+ 40
@@ -651,15 +665,14 @@ extension WebP {
                 let g = SIMD8<Int16>(low: (a &- (u &* 6419) &>> 8 &- (v &* 13320) &>> 8 &+ 8708) &>> 6).limited
                 let b = SIMD8<Int16>(low: (a &+ (u &* 33050) &>> 8 &- 17685) &>> 6).limited
                 let rg = r | g &<< 8, ba = b | Int16(bitPattern: 0xFF00)
-                to.storeBytes(of: SIMD16<Int16>(rg[0], ba[0], rg[1], ba[1], rg[2], ba[2], rg[3], ba[3], rg[4], ba[4], rg[5], ba[5], rg[6], ba[6], rg[7], ba[7]), toByteOffset: (y &* w &+ x) &* 4, as: SIMD16<Int16>.self)
+                to.storeBytes(of: SIMD16<Int16>(rg[0], ba[0], rg[1], ba[1], rg[2], ba[2], rg[3], ba[3], rg[4], ba[4], rg[5], ba[5], rg[6], ba[6], rg[7], ba[7]), toByteOffset: ((y &- rows.lowerBound) &* w &+ x) &* 4, as: SIMD16<Int16>.self)
                 x &+= 8
             }
         }
     }
-    /// Without what was written too much, and with the colours multiplied by the opacity.
+    /// With the colours multiplied by the opacity.
     private static func covered(_ colors: consuming [UInt8], _ opacity: [UInt8]) -> [UInt8] {
         var out = colors
-        out.removeLast(32)
         if !opacity.isEmpty {
             var o = out.mutableSpan
             for i in opacity.indices where opacity[i] < 255 {

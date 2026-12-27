@@ -3,12 +3,13 @@
 
 import PackedBits
 import ByteCodecs
+import _Concurrency
 
 extension WebP {
     /// Reads pixels of 32 bits, blue in the lowest eight and opacity in the highest.
     struct Lossless: ~Copyable, ~Escapable {
         /// What has to be undone after the pixels are there, the last one first.
-        private enum Step {
+        private enum Step: Sendable {
             /// Differences from a guess, which a small picture chooses for each square of 2ⁿ pixels.
             case guess(Int, [UInt32])
             /// Red and blue without what green says about them.
@@ -16,6 +17,28 @@ extension WebP {
             case green
             /// Numbers of colours, several of which may share a pixel.
             case palette([UInt32], Int)
+
+            /// - Parameter top: Which row is the first one of `p`.
+            func undo(_ p: inout [UInt32], _ w: Int, _ rows: Range<Int>, _ top: Int) {
+                switch self {
+                case .guess(let n, let small): Lossless.unguess(&p, w, rows, top, n, small)
+                case .mixed(let n, let small): Lossless.unmix(&p, w, rows, top, n, small)
+                case .green:
+                    var o = p.mutableSpan, m = o.mutableBytes, i = (rows.lowerBound &- top) &* w &* 4
+                    let end = (rows.upperBound &- top) &* w &* 4
+                    while i &+ 32 <= end {
+                        let v = m.bytes.load(fromByteOffset: i, as: SIMD8<UInt32>.self), g = v &>> 8 & 255
+                        m.storeBytes(of: v & 0xFF00_FF00 | (v & 0x00FF_00FF &+ (g | g &<< 16)) & 0x00FF_00FF, toByteOffset: i, as: SIMD8<UInt32>.self)
+                        i &+= 32
+                    }
+                    while i < end {
+                        let v = m.bytes.load(fromByteOffset: i, as: UInt32.self), g = v &>> 8 & 255
+                        m.storeBytes(of: v & 0xFF00_FF00 | (v & 0x00FF_00FF &+ (g | g &<< 16)) & 0x00FF_00FF, toByteOffset: i, as: UInt32.self)
+                        i &+= 4
+                    }
+                case .palette: break
+                }
+            }
         }
         private var bits: BitSource
         private let width: Int, height: Int
@@ -34,8 +57,65 @@ extension WebP {
             bits = b; (width, height) = size
         }
 
+        /// The pixels, blue first.
         @_lifetime(self: copy self)
         mutating func pixels() throws(CodecError) -> [UInt32] {
+            let (steps, w) = try readSteps()
+            return try whole(steps, w)
+        }
+        @_lifetime(self: copy self)
+        private mutating func whole(_ steps: [Step], _ w: Int) throws(CodecError) -> [UInt32] {
+            var out = try picture(w, height, isMain: true), w = w
+            for s in steps.reversed() {
+                if case .palette(let colors, let n) = s { out = Self.colored(out, w, width, height, colors, n); w = width } else { s.undo(&out, w, 0..<height, 0) }
+            }
+            return out
+        }
+        /// The pixels as bytes, red first, with the colours multiplied by the opacity.
+        @_lifetime(self: copy self)
+        mutating func bytes() throws(CodecError) -> [UInt8] {
+            let (steps, w) = try readSteps()
+            guard var undoing = Undoing(steps, width, height) else {
+                let out = try whole(steps, w)
+                var bytes = [UInt8](repeating: 0, count: out.count &* 4), b = bytes.mutableSpan, to = b.mutableBytes
+                WebP.write(out.span, &to, 0)
+                return bytes
+            }
+            var reading = try start(w, height, isMain: true)
+            while undoing.row < height {
+                let rows = undoing.row..<min(undoing.row &+ Undoing.most, height)
+                try read(&reading, rows.upperBound &* w)
+                undoing.add(reading.out.span.extracting(rows.lowerBound &* w..<rows.upperBound &* w))
+            }
+            return undoing.out
+        }
+        /// The same, while another task undoes the steps of the rows before.
+        static func bytes(concurrently data: [UInt8], _ range: Range<Int>) async throws(CodecError) -> [UInt8] {
+            var reader = try Lossless(data.span.extracting(range).bytes)
+            let (steps, w) = try reader.readSteps(), h = reader.height
+            guard h > 128, let undoing = Undoing(steps, w, h) else { var again = try Lossless(data.span.extracting(range).bytes); return try again.bytes() }
+            var reading = try reader.start(w, h, isMain: true), last: [UInt32] = []
+            let other = Other(undoing)
+            for from in stride(from: 0, to: h, by: 64) {
+                let end = min(from &+ 64, h), before = last
+                async let done: Void = other.add(before)
+                var error: CodecError?
+                do throws(CodecError) { try reader.read(&reading, end &* w) } catch let e { error = e }
+                await done
+                if let error { throw error }
+                last = Array(reading.out[from &* w..<end &* w])
+            }
+            await other.add(last)
+            return await other.undoing.out
+        }
+        private actor Other {
+            private(set) var undoing: Undoing
+            init(_ u: Undoing) { undoing = u }
+            func add(_ p: [UInt32]) { undoing.add(p.span) }
+        }
+
+        @_lifetime(self: copy self)
+        private mutating func readSteps() throws(CodecError) -> ([Step], width: Int) {
             var steps: [Step] = [], seen = 0, w = width
             while bits.take(1) == 1 {
                 let kind = bits.take(2)
@@ -56,34 +136,13 @@ extension WebP {
                     steps.append(.palette(colors, n)); w = w.shares(n)
                 }
             }
-            var out = try picture(w, height, isMain: true)
-            for s in steps.reversed() {
-                switch s {
-                case .guess(let n, let small): Self.unguess(&out, w, height, n, small)
-                case .mixed(let n, let small): Self.unmix(&out, w, height, n, small)
-                case .green:
-                    var o = out.mutableSpan, m = o.mutableBytes, i = 0
-                    while i &+ 32 <= m.byteCount {
-                        let v = m.bytes.load(fromByteOffset: i, as: SIMD8<UInt32>.self), g = v &>> 8 & 255
-                        m.storeBytes(of: v & 0xFF00_FF00 | (v & 0x00FF_00FF &+ (g | g &<< 16)) & 0x00FF_00FF, toByteOffset: i, as: SIMD8<UInt32>.self)
-                        i &+= 32
-                    }
-                    while i < m.byteCount {
-                        let v = m.bytes.load(fromByteOffset: i, as: UInt32.self), g = v &>> 8 & 255
-                        m.storeBytes(of: v & 0xFF00_FF00 | (v & 0x00FF_00FF &+ (g | g &<< 16)) & 0x00FF_00FF, toByteOffset: i, as: UInt32.self)
-                        i &+= 4
-                    }
-                case .palette(let colors, let n):
-                    out = Self.colored(out, w, width, height, colors, n); w = width
-                }
-            }
-            return out
+            return (steps, w)
         }
 
         // MARK: - Pixels
 
         /// The codes of a part of the picture: for green, lengths and colours seen lately, then red, blue, opacity and distances.
-        private struct Group {
+        private struct Group: Sendable {
             var heads = InlineArray<5, Int>(repeating: 0)
             /// The opacity, if all have the same.
             var opacity: UInt32?
@@ -91,6 +150,22 @@ extension WebP {
 
         @_lifetime(self: copy self)
         private mutating func picture(_ w: Int, _ h: Int, isMain: Bool) throws(CodecError) -> [UInt32] {
+            var r = try start(w, h, isMain: isMain)
+            try read(&r, w &* h)
+            r.out.removeLast(8)
+            return r.out
+        }
+        /// What is known about a part of the picture before its pixels.
+        private struct Plan: Sendable { let width: Int, total: Int, lately: Int, share: Int, which: [UInt32], codes: PrefixCodes, groups: [Group] }
+        /// A part of the picture as far as it is read.
+        private struct Reading {
+            struct Place { var i = 0, x = 0, y = 0, kept = 0, group: Group }
+            let plan: Plan
+            /// The colours seen lately, by a number made of them.
+            var colors: [UInt32], out: [UInt32], place: Place
+        }
+        @_lifetime(self: copy self)
+        private mutating func start(_ w: Int, _ h: Int, isMain: Bool) throws(CodecError) -> Reading {
             let lately = bits.take(1) == 1 ? bits.take(4) : 0
             guard lately <= 11 else { throw .damaged }
             var share = 0, which: [UInt32] = [], count = 1
@@ -110,17 +185,24 @@ extension WebP {
                 }
             }
 
-            var out = [UInt32](repeating: 0, count: w &* h &+ 8), colors = [UInt32](repeating: 0, count: lately > 0 ? 1 &<< lately : 0)
+            let plan = Plan(width: w, total: w &* h, lately: lately, share: share, which: which, codes: codes, groups: groups)
+            return Reading(plan: plan, colors: [UInt32](repeating: 0, count: lately > 0 ? 1 &<< lately : 0), out: [UInt32](repeating: 0, count: w &* h &+ 8), place: .init(group: groups[share > 0 ? Int(which[0]) : 0]))
+        }
+        /// Goes on until at least `goal` pixels are there.
+        @_lifetime(self: copy self)
+        private mutating func read(_ r: inout Reading, _ goal: Int) throws(CodecError) { try read(r.plan, &r.place, &r.out, &r.colors, goal) }
+        @_lifetime(self: copy self)
+        private mutating func read(_ p: Plan, _ place: inout Reading.Place, _ out: inout [UInt32], _ colors: inout [UInt32], _ goal: Int) throws(CodecError) {
             // Copies, which stay in registers.
-            var b = bits
-            defer { bits = b }
-            let total = w &* h, mask = share > 0 ? 1 &<< share &- 1 : Int.max, across = w.shares(share), all = codes.all
-            var i = 0, x = 0, y = 0, group = groups[share > 0 ? Int(which[0]) : 0], kept = 0
+            var b = bits, i = place.i, x = place.x, y = place.y, kept = place.kept, group = place.group
+            defer { bits = b; place = .init(i: i, x: x, y: y, kept: kept, group: group) }
+            let w = p.width, total = p.total, lately = p.lately, share = p.share, mask = share > 0 ? 1 &<< share &- 1 : Int.max, across = w.shares(share)
+            let codes = p.codes, all = codes.all, which = p.which.span, groups = p.groups.span
             var o = out.mutableSpan, c = colors.mutableSpan
             @inline(__always) func keep(_ upTo: Int, _ o: borrowing MutableSpan<UInt32>, _ c: inout MutableSpan<UInt32>) {
                 while kept < upTo { c[Int((o[kept] &* 0x1E35_A7BD) &>> UInt32(32 &- lately))] = o[kept]; kept &+= 1 }
             }
-            while i < total {
+            while i < goal {
                 if x & mask == 0, share > 0 { group = groups[Int(which[(y &>> share) &* across &+ x &>> share])] }
                 if b.count < 48 { b.fill() }
                 let s = codes.next(group.heads[0], all, &b)
@@ -162,8 +244,6 @@ extension WebP {
                 }
             }
             if b.isShort { throw .damaged }
-            out.removeLast(8)
-            return out
         }
 
         /// A length or a distance: a symbol for how large it is about, and bits for the rest.
@@ -210,14 +290,46 @@ extension WebP {
 
         // MARK: - Steps
 
-        private static func unmix(_ p: inout [UInt32], _ w: Int, _ h: Int, _ n: Int, _ small: [UInt32]) {
+        /// Undoes steps some rows at a time, so that all of it is still near when the next step needs it.
+        private struct Undoing: Sendable {
+            /// How many rows there can be at once.
+            static let most = 32
+            private let steps: [Step], width: Int
+            private var near: [UInt32], above: [UInt32]
+            private(set) var out: [UInt8], row = 0
+            /// `nil` if there are few colours. Then the picture has another width until they are there.
+            init?(_ steps: [Step], _ w: Int, _ h: Int) {
+                for s in steps { if case .palette = s { return nil } }
+                self.steps = steps; width = w; near = [UInt32](repeating: 0, count: w &* (Self.most &+ 1)); above = [UInt32](repeating: 0, count: w); out = [UInt8](repeating: 0, count: w &* h &* 4)
+            }
+            private static func write(_ p: Span<UInt32>, _ out: inout [UInt8], _ at: Int) { var o = out.mutableSpan, to = o.mutableBytes; WebP.write(p, &to, at) }
+            private static func copy(_ p: Span<UInt32>, _ to: inout [UInt32], _ at: Int) { var o = to.mutableSpan; for i in p.indices { o[at &+ i] = p[i] } }
+            mutating func add(_ p: Span<UInt32>) {
+                var from = 0
+                while from < p.count {
+                    // The first row is the one above, as it is after the guess. Nobody else needs it.
+                    let rows = row..<row &+ min((p.count &- from) / width, Self.most), n = rows.count &* width
+                    Self.copy(p.extracting(from..<from &+ n), &near, width)
+                    for s in steps.reversed() {
+                        s.undo(&near, width, rows, rows.lowerBound &- 1)
+                        if case .guess = s { Self.copy(near.span.extracting(n..<n &+ width), &above, 0) }
+                    }
+                    Self.write(near.span.extracting(width..<width &+ n), &out, row &* width &* 4)
+                    Self.copy(above.span, &near, 0)
+                    row = rows.upperBound; from &+= n
+                }
+            }
+        }
+
+        private static func unmix(_ p: inout [UInt32], _ w: Int, _ rows: Range<Int>, _ top: Int, _ n: Int, _ small: [UInt32]) {
             let across = w.shares(n)
             var o = p.mutableSpan
-            for y in 0..<h {
+            for y in rows {
+                let row = (y &- top) &* w
                 for bx in 0..<across {
                     let m = small[(y &>> n) &* across &+ bx]
                     let greenRed = Int32(Int8(truncatingIfNeeded: m)), greenBlue = Int32(Int8(truncatingIfNeeded: m &>> 8)), redBlue = Int32(Int8(truncatingIfNeeded: m &>> 16))
-                    for i in y &* w &+ bx &<< n..<y &* w &+ min(w, (bx &+ 1) &<< n) {
+                    for i in row &+ bx &<< n..<row &+ min(w, (bx &+ 1) &<< n) {
                         let v = o[i], g = Int32(Int8(truncatingIfNeeded: v &>> 8))
                         let r = Int32(truncatingIfNeeded: v &>> 16) &+ (greenRed &* g) &>> 5
                         let b = Int32(truncatingIfNeeded: v) &+ (greenBlue &* g) &>> 5 &+ (redBlue &* Int32(Int8(truncatingIfNeeded: r))) &>> 5
@@ -227,14 +339,17 @@ extension WebP {
             }
         }
 
-        private static func unguess(_ p: inout [UInt32], _ w: Int, _ h: Int, _ n: Int, _ small: [UInt32]) {
+        private static func unguess(_ p: inout [UInt32], _ w: Int, _ rows: Range<Int>, _ top: Int, _ n: Int, _ small: [UInt32]) {
             let across = w.shares(n)
             var o = p.mutableSpan
             // Nothing is known about the first pixel, and those above and to the left have only one neighbour.
-            o[0] = o[0].plus(0xFF00_0000)
-            for x in 1..<max(w, 1) { o[x] = o[x].plus(o[x &- 1]) }
-            for y in 1..<max(h, 1) {
-                let row = y &* w
+            if rows.lowerBound == 0 {
+                let row = (0 &- top) &* w
+                o[row] = o[row].plus(0xFF00_0000)
+                for x in row &+ 1..<row &+ w { o[x] = o[x].plus(o[x &- 1]) }
+            }
+            for y in max(rows.lowerBound, 1)..<max(rows.upperBound, 1) {
+                let row = (y &- top) &* w
                 o[row] = o[row].plus(o[row &- w])
                 for bx in 0..<across {
                     let from = row &+ max(1, bx &<< n), to = row &+ min(w, (bx &+ 1) &<< n)

@@ -31,6 +31,13 @@ import Testing
         // Others start anew every now and then.
         let theirs = Files.write([Files.apple(b, isOpaque: true)], "public.jpeg")
         #expect(try await JPEG.decode(concurrently: theirs).pixels == JPEG.decode(theirs.span).pixels)
+        for f in [WebP.encode(b), WebP.encode(Files.drawing(300, 700, isOpaque: false)), Self.webp] { #expect(try await WebP.decode(concurrently: f) == WebP.decode(f.span)) }
+        #expect(try WebP.decode(WebP.encode(b).span) == b)
+        for i in stride(from: 40, to: Self.webp.count, by: 5) {
+            var d = Self.webp
+            d[i] ^= 0x5A
+            #expect(await (try? WebP.decode(concurrently: d)) == (try? WebP.decode(d.span)))
+        }
         // What is broken is broken in the same way, or at least no danger.
         for i in stride(from: 700, to: one.count, by: one.count / 9) { var d = one; d[i] ^= 0x5A; _ = try? await JPEG.decode(concurrently: d); _ = try? await JPEG.decode(concurrently: Array(d[..<i])) }
     }

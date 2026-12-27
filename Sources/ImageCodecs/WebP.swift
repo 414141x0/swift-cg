@@ -110,30 +110,31 @@ public struct WebP: Sendable {
         guard f.width &* f.height <= own.count &* 40_000 else { throw .damaged }
         if !f.isLossless { return Bitmap(width: f.width, height: f.height, pixels: Self.colored(try Self.planes(own), try opacity(f, data))) }
         var reader = try Lossless(own.bytes)
-        let p = try reader.pixels()
-        var out = [UInt8](repeating: 0, count: p.count &* 4), s = out.mutableSpan, to = s.mutableBytes
-        let from = p.span.bytes
+        return Bitmap(width: f.width, height: f.height, pixels: try reader.bytes())
+    }
+    /// Changes the places of red and blue, and multiplies them by the opacity.
+    static func write(_ p: Span<UInt32>, _ to: inout MutableRawSpan, _ at: Int) {
+        let from = p.bytes
         var i = 0
         // Eight at a time while they are opaque.
         while i &+ 8 <= p.count {
             let v = from.load(fromByteOffset: i &* 4, as: SIMD8<UInt32>.self), all = v.lowHalf & v.highHalf
             guard (all.x & all.y & all.z & all.w) &>> 24 == 255 else { break }
-            to.storeBytes(of: v & 0xFF00_FF00 | (v & 255) &<< 16 | v &>> 16 & 255, toByteOffset: i &* 4, as: SIMD8<UInt32>.self)
+            to.storeBytes(of: v & 0xFF00_FF00 | (v & 255) &<< 16 | v &>> 16 & 255, toByteOffset: at &+ i &* 4, as: SIMD8<UInt32>.self)
             i &+= 8
         }
         for i in i..<p.count {
-            // Red and blue change places.
             let v = p[i], c = v & 0xFF00_FF00 | (v & 255) &<< 16 | (v &>> 16) & 255
-            if v &>> 24 == 255 { to.storeBytes(of: c, toByteOffset: i &* 4, as: UInt32.self, .littleEndian); continue }
-            to.storeBytes(of: multiplied(SIMD4(UInt8(truncatingIfNeeded: c), UInt8(truncatingIfNeeded: c &>> 8), UInt8(truncatingIfNeeded: c &>> 16), UInt8(truncatingIfNeeded: c &>> 24))), toByteOffset: i &* 4, as: SIMD4<UInt8>.self)
+            if v &>> 24 == 255 { to.storeBytes(of: c, toByteOffset: at &+ i &* 4, as: UInt32.self, .littleEndian); continue }
+            to.storeBytes(of: multiplied(SIMD4(UInt8(truncatingIfNeeded: c), UInt8(truncatingIfNeeded: c &>> 8), UInt8(truncatingIfNeeded: c &>> 16), UInt8(truncatingIfNeeded: c &>> 24))), toByteOffset: at &+ i &* 4, as: SIMD4<UInt8>.self)
         }
-        return Bitmap(width: f.width, height: f.height, pixels: out)
     }
 
-    /// The first picture, with two tasks where that is of use.
+    /// The first picture, with several tasks where that is of use.
     public static func decode(concurrently data: [UInt8]) async throws(CodecError) -> Bitmap {
         let w = try WebP(data.span)
-        guard let f = w.frames.first, !f.isLossless, f.width == w.width, f.height == w.height, f.width &* f.height <= f.pixels.count &* 40_000 else { return try w.frame(0, data.span) }
+        guard let f = w.frames.first, f.width == w.width, f.height == w.height, f.width &* f.height <= f.pixels.count &* 40_000 else { return try w.frame(0, data.span) }
+        if f.isLossless { return Bitmap(width: f.width, height: f.height, pixels: try await Lossless.bytes(concurrently: data, f.pixels)) }
         return Bitmap(width: f.width, height: f.height, pixels: try await pixels(concurrently: data, f.pixels, try w.opacity(f, data.span)))
     }
 

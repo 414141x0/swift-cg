@@ -47,7 +47,7 @@ let copy = file.finalize()
 | QOI, Targa, PBM, PGM, PPM, PAM | everything | 8 bits |
 | ICNS, DDS (BC1 to BC5), Radiance HDR, farbfeld, PCX, SGI, WBMP, OTB, XBM, XPM, OpenRaster | what is common | |
 
-Colour profiles, orientation, density and EXIF come along where a format has them. There is no HEIC, AVIF or JPEG XL, no arithmetic coding or 12 bits in JPEG with loss, and WebP isn't written with loss. What a file says is an `ImageInfo` instead of a dictionary of anything.
+Colour profiles, orientation, density and EXIF come along where a format has them. HEIC is in a package of its own, with the codec of films that it stands on (`swift-media`). There is no AVIF or JPEG XL, no arithmetic coding or 12 bits in JPEG with loss, and WebP isn't written with loss. What a file says is an `ImageInfo` instead of a dictionary of anything.
 
 Large pictures can be shared among cores, with the same result: `try await file.pixels(concurrentlyAt: 0)` for JPEG and WebP, `await JPEG.encode(concurrently: bitmap, quality: 0.9)` and `await PNG.encode(concurrently: bitmap)`.
 
@@ -92,10 +92,10 @@ Files of photos, and in brackets with all cores. What Apple's ImageIO needs is n
 | PNG, 3000 × 3000 | 51 | 65 | 113 (16), 3.6 MB | 236, 4.5 MB |
 | PNG of an app's window | 3.1 | 3.6 | 7.3 (4.3), 0.30 MB | 7.9, 0.38 MB |
 | TIFF, 3000 × 3000 | 4.2 | 5.8 | | |
-| WebP, 3000 × 3000 | 23 (15) | 18 | | |
-| WebP, 2048 × 2048, much detail | 59 (54) | 49 | | |
-| WebP without loss, 3000 × 3000 | 78 | 71 | 243, 2.7 MB | |
-| WebP without loss, an app's window | 3.1 | 3.2 | 12, 0.24 MB | |
+| WebP, 3000 × 3000 | 24 (13) | 19 | | |
+| WebP, 2048 × 2048, much detail | 62 (50) | 52 | | |
+| WebP without loss, 3000 × 3000 | 81 (45) | 76 | 243, 2.7 MB | |
+| WebP without loss, an app's window | 3.3 (2.4) | 3.4 | 12, 0.24 MB | |
 
 Shapes go from their edges straight to pixels, eight at a time, without a mask in between.
 
