@@ -18,8 +18,9 @@ let package = Package(
     targets: [
         .target(name: "Raster", dependencies: [.product(name: "SIMDKit", package: "swift-simd")], swiftSettings: settings),
         .target(name: "CG", dependencies: ["Raster", .product(name: "SIMDKit", package: "swift-simd")], swiftSettings: settings),
-        .target(name: "ByteCodecs", dependencies: ["Raster"], swiftSettings: settings),
-        .target(name: "ImageCodecs", dependencies: ["ByteCodecs", "Raster", .product(name: "SIMDKit", package: "swift-simd")], swiftSettings: settings),
+        .target(name: "PackedBits", swiftSettings: settings),
+        .target(name: "ByteCodecs", dependencies: ["PackedBits", "Raster"], swiftSettings: settings),
+        .target(name: "ImageCodecs", dependencies: ["ByteCodecs", "PackedBits", "Raster", .product(name: "SIMDKit", package: "swift-simd")], swiftSettings: settings),
         .target(name: "CGImageIO", dependencies: ["ImageCodecs", "ByteCodecs", "Raster", "CG"], swiftSettings: settings),
         // The same drawings with Apple's framework, to compare with.
         .target(name: "Apple", path: "Tests/Apple"),

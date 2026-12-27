@@ -1,5 +1,6 @@
 // ByteCodecs/BrotliWriter.swift
 
+import PackedBits
 import Raster
 
 extension Brotli {

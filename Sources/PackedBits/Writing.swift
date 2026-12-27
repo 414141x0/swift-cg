@@ -1,37 +1,40 @@
-// ByteCodecs/Writing.swift
-// What packing with Brotli and Deflate have in common, besides looking for matches.
+// PackedBits/Writing.swift
+// What packing has in common in all formats, besides looking for matches.
 
 /// Bits, the lowest ones first.
-struct BitSink {
+public struct BitSink {
     /// There is always room for eight bytes more than the `size` that count.
-    private var bytes = [UInt8](repeating: 0, count: 64), size = 0, bits: UInt64 = 0, used = 0
-    var count: Int { size &* 8 &+ used }
+    @usableFromInline var bytes = [UInt8](repeating: 0, count: 64), size = 0
+    @usableFromInline var bits: UInt64 = 0
+    @usableFromInline var used = 0
+    public init() {}
+    public var count: Int { size &* 8 &+ used }
     /// - Parameter n: At most 32.
-    @inline(__always)
-    mutating func put(_ v: Int, _ n: Int) {
+    @inlinable @inline(__always)
+    public mutating func put(_ v: Int, _ n: Int) {
         bits |= UInt64(truncatingIfNeeded: v) &<< UInt64(used)
         used &+= n
         if used >= 32 { flush() }
     }
-    private mutating func flush() {
+    @usableFromInline mutating func flush() {
         if size &+ 16 > bytes.count { bytes.append(contentsOf: repeatElement(0, count: bytes.count)) }
         let n = used &>> 3, v = bits, at = size
         do { var s = bytes.mutableSpan, m = s.mutableBytes; m.storeBytes(of: v, toByteOffset: at, as: UInt64.self, .littleEndian) }
         size &+= n; used &-= n &* 8
         bits = n == 8 ? 0 : bits &>> UInt64(n &* 8)
     }
-    mutating func align() { used = (used &+ 7) & ~7; flush() }
-    mutating func append(_ s: ArraySlice<UInt8>) { align(); bytes.removeLast(bytes.count &- size); bytes += s; size = bytes.count; bytes.append(contentsOf: repeatElement(0, count: 64)) }
-    func finish() -> [UInt8] { var s = self; s.align(); s.bytes.removeLast(s.bytes.count &- s.size); return s.bytes }
-    func finish(with other: BitSink) -> [UInt8] { finish() + other.finish() }
+    public mutating func align() { used = (used &+ 7) & ~7; flush() }
+    public mutating func append(_ s: ArraySlice<UInt8>) { align(); bytes.removeLast(bytes.count &- size); bytes += s; size = bytes.count; bytes.append(contentsOf: repeatElement(0, count: 64)) }
+    public func finish() -> [UInt8] { var s = self; s.align(); s.bytes.removeLast(s.bytes.count &- s.size); return s.bytes }
+    public func finish(with other: BitSink) -> [UInt8] { finish() + other.finish() }
 }
 
 /// A prefix code: how many bits each symbol takes, and which.
-package struct PrefixCode {
-    package var lengths: [UInt8]
-    var bits: [UInt16]
+public struct PrefixCode {
+    public var lengths: [UInt8]
+    public internal(set) var bits: [UInt16]
 
-    package init(_ counts: [Int32], limit: Int = 15) {
+    public init(_ counts: [Int32], limit: Int = 15) {
         let used = counts.indices.filter { counts[$0] > 0 }
         lengths = [UInt8](repeating: 0, count: counts.count); bits = [UInt16](repeating: 0, count: counts.count)
         if used.count < 2 { return }
@@ -50,7 +53,7 @@ package struct PrefixCode {
         assign()
     }
     /// The code with these lengths.
-    init(lengths: [UInt8]) { self.lengths = lengths; bits = [UInt16](repeating: 0, count: lengths.count); assign() }
+    public init(lengths: [UInt8]) { self.lengths = lengths; bits = [UInt16](repeating: 0, count: lengths.count); assign() }
     /// Gives each symbol its bits: the shorter ones and the lower symbols come first.
     private mutating func assign() {
         var next = 0
@@ -59,6 +62,6 @@ package struct PrefixCode {
             next &<<= 1
         }
     }
-    @inline(__always) func put(_ s: Int, _ out: inout BitSink) { out.put(Int(bits[s]), Int(lengths[s])) }
+    @inlinable @inline(__always) public func put(_ s: Int, _ out: inout BitSink) { out.put(Int(bits[s]), Int(lengths[s])) }
 }
 extension UInt16 { fileprivate func bitReversed(_ n: Int) -> UInt16 { var v = self, r: UInt16 = 0; for _ in 0..<n { r = r &<< 1 | v & 1; v &>>= 1 }; return r } }

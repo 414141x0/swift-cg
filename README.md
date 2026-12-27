@@ -18,8 +18,8 @@ let pixels = context.data        // [UInt8]
 | `CG` | `CGContext`, `CGPath`, `CGColor`, `CGColorSpace`, `CGGradient`, `CGShading`, `CGFunction`, `CGPattern`, `CGLayer`, `CGImage`, `CGFont`, `CGAffineTransform` and the geometry types, with Apple's names, parameters and results |
 | `Raster` | What is underneath, to use directly: `Path`, `Stroker`, `CoverageBuilder`, `Canvas`, `DeepCanvas`, gradients and 32 ways to blend, in `Float` with y pointing down |
 | `CGImageIO` | `CGImageSource` and `CGImageDestination`: pictures from files and into them, with what a camera says about them, and small versions |
-| `ImageCodecs` | PNG, JPEG, TIFF, GIF and BMP, to use directly |
-| `ByteCodecs` | Deflate and Brotli, both ways, and checksums |
+| `ImageCodecs` | PNG, JPEG, WebP, TIFF, GIF, BMP and thirteen others, to use directly |
+| `ByteCodecs` | Deflate and Brotli, both ways, ZIP archives, and checksums |
 
 ## Files
 
@@ -38,13 +38,18 @@ let copy = file.finalize()
 
 | | Reads | Writes |
 |---|---|---|
-| PNG | all kinds, interlaced too | 8 and 16 bits |
-| JPEG | baseline and progressive, grey, RGB and CMYK | baseline, with the smallest codes |
-| TIFF | 1 to 16 bits, strips and tiles, several pages, unpacked, PackBits, LZW and Deflate | 8 and 16 bits, Deflate |
+| PNG | all kinds, interlaced too, with movement | 8 and 16 bits, with movement |
+| JPEG | baseline, progressive and lossless up to 16 bits, grey, RGB and CMYK | baseline, with the smallest codes |
+| WebP | with loss and without, opacity, movement | without loss, a third smaller than PNG |
+| TIFF | 1 to 32 bits, fractions of 16 to 64, strips and tiles, several pages, files of more than 4 GB, brightness apart from colour; unpacked, PackBits, LZW, Deflate, JPEG and fax | 8 and 16 bits, Deflate |
 | GIF | everything, with movement | movement, each picture with its own 256 colours |
-| BMP | 1 to 32 bits | 24 and 32 bits |
+| BMP, ICO, CUR | 1 to 32 bits, PNG inside | 24 and 32 bits; PNG inside |
+| QOI, Targa, PBM, PGM, PPM, PAM | everything | 8 bits |
+| ICNS, DDS (BC1 to BC5), Radiance HDR, farbfeld, PCX, SGI, WBMP, OTB, XBM, XPM, OpenRaster | what is common | |
 
-Colour profiles, orientation, density and EXIF come along where a format has them. There is no HEIC, WebP or moving PNG. What a file says is an `ImageInfo` instead of a dictionary of anything.
+Colour profiles, orientation, density and EXIF come along where a format has them. There is no HEIC, AVIF or JPEG XL, no arithmetic coding or 12 bits in JPEG with loss, and WebP isn't written with loss. What a file says is an `ImageInfo` instead of a dictionary of anything.
+
+Large pictures can be shared among cores, with the same result: `try await file.pixels(concurrentlyAt: 0)` for JPEG and WebP, `await JPEG.encode(concurrently: bitmap, quality: 0.9)` and `await PNG.encode(concurrently: bitmap)`.
 
 ## Colour
 
@@ -78,20 +83,26 @@ One thread of an M4 Pro, into 1000 × 1000 pixels:
 | A translucent layer over everything | 2.3 |
 | A shadow with a blur of 30 under a shape of 800 × 800 | 8.5 |
 
-A photo of 3000 × 1687 pixels, and what Apple's ImageIO needs for the same:
+Files of photos, and in brackets with all cores. What Apple's ImageIO needs is next to it; it reads JPEG with a part of the chip that does nothing else.
 
 | | Reading | Apple's | Writing | Apple's |
 |---|---|---|---|---|
-| JPEG | 17 | 10 | 32, 0.6 MB | 26, 1.1 MB |
-| JPEG, an eighth of the size | 7 | | | |
-| PNG | 73 | 50 | 198, 5.9 MB | 178, 6.4 MB |
+| JPEG, 2048 × 2048, much detail | 17 (5.6) | 8.8 | 25 (4.3), 2.3 MB | 53, 3.0 MB |
+| JPEG, 3000 × 3000 | 13 (3.2) | 15 | 26 (3.8), 0.5 MB | 29, 0.7 MB |
+| PNG, 3000 × 3000 | 51 | 65 | 113 (16), 3.6 MB | 236, 4.5 MB |
+| PNG of an app's window | 3.1 | 3.6 | 7.3 (4.3), 0.30 MB | 7.9, 0.38 MB |
+| TIFF, 3000 × 3000 | 4.2 | 5.8 | | |
+| WebP, 3000 × 3000 | 23 (15) | 18 | | |
+| WebP, 2048 × 2048, much detail | 59 (54) | 49 | | |
+| WebP without loss, 3000 × 3000 | 78 | 71 | 243, 2.7 MB | |
+| WebP without loss, an app's window | 3.1 | 3.2 | 12, 0.24 MB | |
 
 Shapes go from their edges straight to pixels, eight at a time, without a mask in between.
 
 ## Add it
 
 ```swift
-.package(url: "https://github.com/414141x0/swift-cg.git", from: "0.3.0")
+.package(url: "https://github.com/414141x0/swift-cg.git", from: "0.4.0")
 ```
 
 and `.product(name: "CG", package: "swift-cg")` to the target. Needs Swift 6.4.

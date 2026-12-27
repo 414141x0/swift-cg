@@ -16,7 +16,7 @@ public final class CGImageDestination {
 
     /// - Parameter type: Such as `public.png`. `nil` comes back for those that can't be written.
     public init?(type: String, count: Int = 1) {
-        guard let f = ImageFormat(type: type), count > 0, count == 1 || f == .gif || f == .tiff else { return nil }
+        guard let f = ImageFormat(type: type), f.canBeWritten, count > 0, count == 1 || f.canHaveMany else { return nil }
         format = f; self.count = count
     }
     /// - Parameters:
@@ -42,11 +42,19 @@ public final class CGImageDestination {
     public func finalize() -> [UInt8]? {
         guard pictures.count == count else { return nil }
         switch format {
-        case .png: if case .deep(let b) = pictures[0] { return PNG.encode(b, infos[0]) } else { return PNG.encode(pictures[0].bitmap, infos[0]) }
+        case .png:
+            if pictures.count > 1 { return PNG.encode(pictures.map { $0.bitmap }, infos, loopCount: loopCount ?? 1) }
+            if case .deep(let b) = pictures[0] { return PNG.encode(b, infos[0]) } else { return PNG.encode(pictures[0].bitmap, infos[0]) }
         case .jpeg: return JPEG.encode(pictures[0].bitmap, quality: quality, infos[0])
         case .gif: return GIF.encode(pictures.map { $0.bitmap }, infos, loopCount: loopCount)
         case .tiff: return TIFF.encode(pictures, infos)
+        case .webp: return WebP.encode(pictures[0].bitmap, infos[0])
         case .bmp: return BMP.encode(pictures[0].bitmap, infos[0])
+        case .ico: return ICO.encode(pictures.map { $0.bitmap })
+        case .qoi: return QOI.encode(pictures[0].bitmap)
+        case .tga: return TGA.encode(pictures[0].bitmap)
+        case .pnm: return PNM.encode(pictures[0].bitmap)
+        default: return nil
         }
     }
 }

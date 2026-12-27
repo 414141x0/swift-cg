@@ -22,8 +22,20 @@ struct Directory {
     /// Where the next one is, or 0.
     private(set) var next = 0
 
-    init(_ b: borrowing ByteView, at start: Int) {
-        guard start > 0 else { return }
+    /// - Parameter isBig: Whether numbers of places have 64 bits, for files of more than four gigabytes.
+    init(_ b: borrowing ByteView, at start: Int, isBig: Bool = false) {
+        guard start > 0, start < b.count else { return }
+        if isBig {
+            let n = b.fit(b.u64(start), start &+ 8, 20)
+            for i in 0..<n {
+                let at = start &+ 8 &+ i &* 20, kind = b.u16(at &+ 2), n = b.u64(at &+ 4)
+                guard let size = Self.size(kind), n <= b.count else { continue }
+                let from = n &* size <= 8 ? at &+ 12 : b.u64(at &+ 12)
+                fields.append((b.u16(at), kind, b.fit(n, from, size), from))
+            }
+            next = b.u64(start &+ 8 &+ n &* 20)
+            return
+        }
         for i in 0..<b.fit(b.u16(start), start &+ 2, 12) {
             let at = start &+ 2 &+ i &* 12, kind = b.u16(at &+ 2), n = b.u32(at &+ 4)
             guard let size = Self.size(kind), n <= b.count else { continue }
@@ -33,14 +45,14 @@ struct Directory {
         next = b.u32(start &+ 2 &+ b.u16(start) &* 12)
     }
     private static func size(_ kind: Int) -> Int? {
-        switch kind { case 1, 2, 6, 7: 1; case 3, 8: 2; case 4, 9, 11, 13: 4; case 5, 10, 12: 8; default: nil }
+        switch kind { case 1, 2, 6, 7: 1; case 3, 8: 2; case 4, 9, 11, 13: 4; case 5, 10, 12, 16, 17, 18: 8; default: nil }
     }
     func integers(_ tag: Int, _ b: borrowing ByteView) -> [Int] {
         guard let f = fields.first(where: { $0.tag == tag }) else { return [] }
         var out: [Int] = []
         out.reserveCapacity(f.count)
         for k in 0..<f.count {
-            switch f.kind { case 1, 7: out.append(b.u8(f.at &+ k)); case 3: out.append(b.u16(f.at &+ k &* 2)); case 4, 13: out.append(b.u32(f.at &+ k &* 4)); default: return [] }
+            switch f.kind { case 1, 7: out.append(b.u8(f.at &+ k)); case 3: out.append(b.u16(f.at &+ k &* 2)); case 4, 13: out.append(b.u32(f.at &+ k &* 4)); case 16, 18: out.append(b.u64(f.at &+ k &* 8)); default: return [] }
         }
         return out
     }
@@ -69,6 +81,7 @@ struct Directory {
                 case 8: numbers.append(Double(Int16(truncatingIfNeeded: b.u16(f.at &+ k &* 2))))
                 case 9: numbers.append(signed(b.u32(f.at &+ k &* 4)))
                 case 10: numbers.append(ratio(signed(b.u32(f.at &+ k &* 8)), signed(b.u32(f.at &+ k &* 8 &+ 4))))
+                case 16, 17, 18: numbers.append(Double(b.u64(f.at &+ k &* 8)))
                 case 11: numbers.append(Double(Float(bitPattern: UInt32(b.u32(f.at &+ k &* 4)))))
                 default:
                     let a = UInt64(b.u32(f.at &+ k &* 8)), c = UInt64(b.u32(f.at &+ k &* 8 &+ 4))

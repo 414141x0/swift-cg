@@ -1,5 +1,6 @@
 // ByteCodecs/Deflate.swift
 
+import PackedBits
 import Raster
 
 /// Packs bytes as WOFF, PNG and PDF files have them. `Inflate` unpacks them again.
@@ -18,18 +19,25 @@ public enum Deflate {
     }
 
     /// Without any wrapper (RFC 1951).
-    public static func raw(_ input: [UInt8], _ effort: Effort = .most) -> [UInt8] {
+    /// - Parameter isLast: Whether this is the end. If not, more that was packed by itself can follow, byte by byte.
+    public static func raw(_ input: [UInt8], _ effort: Effort = .most, isLast: Bool = true) -> [UInt8] {
+        var out = raw(input, effort, isLast)
+        // An empty block of plain bytes, which starts and ends where a byte does.
+        if !isLast { out.put(0, 3); out.align(); out.put(0, 16); out.put(0xFFFF, 16) }
+        return out.finish()
+    }
+    private static func raw(_ input: [UInt8], _ effort: Effort, _ isLast: Bool) -> BitSink {
         var out = BitSink(), at = 0
         // An empty block with the usual codes.
-        if input.isEmpty { out.put(3, 3); out.put(0, 7); return out.finish() }
+        if input.isEmpty { if isLast { out.put(3, 3); out.put(0, 7) }; return out }
         if effort == .quick {
             var finder = QuickFinder(count: input.count)
             while at < input.count {
                 let steps = finder.steps(input, from: at), end = finder.at
-                Block(range: at..<end, steps: steps).write(input, isLast: end == input.count, &out)
+                Block(range: at..<end, steps: steps).write(input, isLast: isLast && end == input.count, &out)
                 at = end
             }
-            return out.finish()
+            return out
         }
         var finder = MatchFinder(input, start: 0, shortest: 3, longest: 258, farthest: 1 &<< 15, isCut: true), parser = Parser(input)
         while at < input.count {
@@ -40,10 +48,10 @@ public enum Deflate {
                 blocks = Block.split(blocks.flatMap { $0.steps }, from: at, input)
                 for i in blocks.indices { blocks[i].steps = parser.parse(blocks[i].range, matches, from: at, Prices(Counts(blocks[i].steps[...], input, blocks[i].range.lowerBound))) }
             }
-            for (i, b) in blocks.enumerated() { b.write(input, isLast: end == input.count && i == blocks.count &- 1, &out) }
+            for (i, b) in blocks.enumerated() { b.write(input, isLast: isLast && end == input.count && i == blocks.count &- 1, &out) }
             at = end
         }
-        return out.finish()
+        return out
     }
 
     /// A byte as it is if `length` is 1, or a repeat.
@@ -63,7 +71,7 @@ public enum Deflate {
 
     /// Remembers where each four bytes were last, and looks at a few places only.
     private struct QuickFinder {
-        private static let bits: UInt32 = 15, tries = 6
+        private static let bits: UInt32 = 15, tries = 4
         private var heads = [Int32](repeating: -1, count: 1 &<< Int(bits)), before: [Int32]
         private(set) var at = 0
         init(count: Int) { before = [Int32](repeating: -1, count: min(count, 1 &<< 15)) }
@@ -105,7 +113,7 @@ public enum Deflate {
                 out.append(Step(length: UInt16(truncatingIfNeeded: best), distance: UInt16(truncatingIfNeeded: i &- from &- 1)))
                 let next = i &+ best
                 i &+= 1
-                while i < next { if i &+ 4 <= n, best < 64 || i & 7 == 0 { let h = hash(i); before[i & mask] = heads[h]; heads[h] = Int32(truncatingIfNeeded: i) }; i &+= 1 }
+                while i < next { if i &+ 4 <= n, best < 16 || i & 3 == 0 { let h = hash(i); before[i & mask] = heads[h]; heads[h] = Int32(truncatingIfNeeded: i) }; i &+= 1 }
             }
             at = i
             return out

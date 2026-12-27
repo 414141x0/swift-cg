@@ -96,7 +96,29 @@ extension CGImage {
 }
 
 extension ImageFormat {
-    public var type: String { switch self { case .png: "public.png"; case .jpeg: "public.jpeg"; case .gif: "com.compuserve.gif"; case .tiff: "public.tiff"; case .bmp: "com.microsoft.bmp" } }
+    public var type: String {
+        switch self {
+        case .png: "public.png"
+        case .jpeg: "public.jpeg"
+        case .gif: "com.compuserve.gif"
+        case .tiff: "public.tiff"
+        case .bmp: "com.microsoft.bmp"
+        case .webp: "org.webmproject.webp"
+        case .ico: "com.microsoft.ico"
+        case .icns: "com.apple.icns"
+        case .qoi: "org.qoiformat.qoi"
+        case .tga: "com.truevision.tga-image"
+        case .pnm: "public.pbm"
+        case .farbfeld: "org.suckless.farbfeld"
+        case .hdr: "public.radiance"
+        case .dds: "com.microsoft.dds"
+        case .pcx: "com.zsoft.pcx"
+        case .sgi: "com.sgi.sgi-image"
+        case .phone: "org.wapforum.wbmp"
+        case .ora: "org.openraster.ora"
+        case .xpixmap: "org.x.pixmap"
+        }
+    }
     public init?(type: String) {
         guard let f = Self.allCases.first(where: { $0.type == type }) else { return nil }
         self = f

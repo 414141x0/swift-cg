@@ -6,14 +6,17 @@ public import Raster
 
 public enum TIFF {
     private static func view(_ data: Span<UInt8>) throws(CodecError) -> Bool {
+        let b = ByteView(data)
+        if data.count > 16, b.u32(0) == 0x4949_2B00 || b.u32(0) == 0x4D4D_002B { return b.u8(0) == 0x49 }
         guard data.count > 16, let isLittle = Exif.view(data) else { throw .damaged }
         return isLittle
     }
     /// The directories of all pictures.
     private static func directories(_ b: borrowing ByteView) -> [Directory] {
-        var all: [Directory] = [], at = b.u32(4), seen: Set<Int> = []
+        let isBig = b.u16(2) == 43
+        var all: [Directory] = [], at = isBig ? b.u64(8) : b.u32(4), seen: Set<Int> = []
         // Broken files may go round in circles.
-        while at > 0, all.count < 4096, seen.insert(at).inserted { let d = Directory(b, at: at); if d.fields.isEmpty { break }; all.append(d); at = d.next }
+        while at > 0, all.count < 4096, seen.insert(at).inserted { let d = Directory(b, at: at, isBig: isBig); if d.fields.isEmpty { break }; all.append(d); at = d.next }
         return all
     }
 
@@ -45,47 +48,102 @@ public enum TIFF {
 
         let width = value(256, 0), height = value(257, 0), depth = value(258, 1), channels = value(277, 1)
         let compression = value(259, 1), kind = value(262, 1), isPlanar = value(284, 1) == 2 && channels > 1, predictor = value(317, 1)
-        guard 1...16384 ~= width, 1...16384 ~= height, 1...8 ~= channels, [1, 2, 4, 8, 16].contains(depth), depth >= 8 || channels == 1,
-              values(258).allSatisfy({ $0 == depth }) else { throw .damaged }
+        guard 1...16384 ~= width, 1...16384 ~= height, 1...16 ~= channels, 1...64 ~= depth, values(258).allSatisfy({ $0 == depth }) else { throw .damaged }
+        let isUsual = [1, 2, 4, 8, 16].contains(depth) && (depth >= 8 || channels == 1) && [1, 4].contains(value(339, 1)) && predictor < 3 && kind != 6 && compression != 7
         let colors: Int
         switch kind {
         case 0, 1, 3: colors = 1
-        case 2: colors = 3
+        case 2, 6: colors = 3
         case 5: colors = 4
-        default: throw .damaged
+        default: throw .unsupported
         }
         guard channels >= colors else { throw .damaged }
         let extra = channels > colors ? value(338, 0) : 0, palette = kind == 3 ? values(320) : []
         guard kind != 3 || palette.count >= 3 &<< depth else { throw .damaged }
 
         // Strips are tiles as wide as the picture.
-        let isTiled = !values(324).isEmpty
+        let isTiled = value(322, 0) > 0
         let tw = isTiled ? value(322, 0) : width, th = isTiled ? value(323, 0) : min(max(value(278, height), 1), height)
-        let offsets = values(isTiled ? 324 : 273), sizes = values(isTiled ? 325 : 279)
+        let offsets = values(isTiled && !values(324).isEmpty ? 324 : 273), sizes = values(isTiled && !values(325).isEmpty ? 325 : 279)
         guard 1...32768 ~= tw, 1...32768 ~= th else { throw .damaged }
         let across = (width &+ tw &- 1) / tw, down = (height &+ th &- 1) / th, layers = isPlanar ? channels : 1
         guard offsets.count >= across &* down &* layers else { throw .damaged }
         let inside = isPlanar ? 1 : channels, stride = (tw &* inside &* depth &+ 7) / 8
-        // LZW, the best of them at it, makes at most some 1,400 bytes of one; Deflate 1,032.
-        guard width &* height &* channels &* depth / 8 / 2048 <= data.count else { throw .damaged }
+        // LZW, the best of them at it, makes at most some 1,400 bytes of one; Deflate 1,032. Faxes and JPEG can say even more with less.
+        guard width &* height &* channels &* depth / 8 / (2...4 ~= compression || compression == 7 ? 1 &<< 17 : 2048) <= data.count else { throw .damaged }
 
+        let turned = value(266, 1) == 2
+        /// What is in a strip or a tile, no longer packed.
+        func unpacked(_ from: Int, _ size: Int, _ stride: Int, _ rows: Int) throws(CodecError) -> [UInt8] {
+            guard from >= 0, size >= 0, from <= data.count, size <= data.count &- from else { throw .damaged }
+            let body = data.extracting(from..<from &+ size), all = stride &* rows
+            if turned, compression != 1 {
+                let other = [UInt8](capacity: size) { out in for k in 0..<size { out.append(body[k].turned) } }
+                return try unpacked(other.span, all, rows)
+            }
+            return try unpacked(body, all, rows)
+        }
+        func unpacked(_ body: Span<UInt8>, _ all: Int, _ rows: Int) throws(CodecError) -> [UInt8] {
+            switch compression {
+            case 1: return [UInt8](capacity: body.count) { out in for k in 0..<body.count { out.append(body[k]) } }
+            case 2: return Fax.decode(body, tw, rows, .plain)
+            case 3: return Fax.decode(body, tw, rows, .group3(isMixed: value(292, 0) & 1 == 1))
+            case 4: return Fax.decode(body, tw, rows, .group4)
+            case 5: return body.count > 1 && body[0] == 0 && body[1] & 1 == 1 ? unlzw(old: body, count: all) : unlzw(body, count: all)
+            case 8, 32946: return try Inflate.zlib(body, expecting: all)
+            case 32773: return unpack(body, count: all)
+            default: throw .unsupported
+            }
+        }
+        if !isUsual {
+            let w = directory.fields.first { $0.tag == 529 && $0.kind == 5 && $0.count == 3 }.map { f in SIMD2(Float(b.u32(f.at)) / Float(max(1, b.u32(f.at &+ 4))), Float(b.u32(f.at &+ 16)) / Float(max(1, b.u32(f.at &+ 20)))) }
+            let weights = w.flatMap { $0.x > 0 && $0.y > 0 && $0.x + $0.y < 0.9 ? $0 : nil } ?? SIMD2(0.299, 0.114)
+            let l = Layout(width: width, height: height, depth: depth, channels: channels, colors: colors, kind: kind, extra: extra, format: value(339, 1) == 4 ? 1 : value(339, 1), predictor: predictor, isLittle: isLittle, isPlanar: isPlanar,
+                           tw: tw, th: th, isTiled: isTiled, share: kind == 6 && compression != 7 && !isPlanar ? (values(530).first ?? 2, values(530).last ?? 2) : (1, 1), palette: palette, weights: weights)
+            var tables = directory.bytes(347, b) ?? []
+            if compression == 7 {
+                guard depth == 8, !isPlanar else { throw .unsupported }
+                // The tables stand once for all pieces, which are files of their own otherwise. What kind of colours they have is known here only.
+                tables = [0xFF, 0xD8, 0xFF, 0xEE, 0, 14] + Array("Adobe".utf8) + [0, 100, 0, 0, 0, 0, kind == 2 ? 0 : channels == 4 ? 0 : 1] + (tables.count > 4 ? Array(tables[2..<tables.count &- 2]) : [])
+                var out = Bitmap(width: width, height: height, pixels: [UInt8](repeating: 0, count: width &* height &* 4))
+                for i in 0..<across &* down {
+                    let from = offsets[i], size = i < sizes.count ? sizes[i] : data.count &- from
+                    guard from >= 0, size > 2, from <= data.count, size <= data.count &- from else { throw .damaged }
+                    var file = tables
+                    file.reserveCapacity(tables.count &+ size)
+                    for k in 2..<size { file.append(data[from &+ k]) }
+                    let tile = try JPEG.decode(file.span), x = i % across &* tw, y = i / across &* th
+                    for r in 0..<min(tile.height, height &- y) { for c in 0..<min(tile.width, width &- x) &* 4 { out.pixels[((y &+ r) &* width &+ x) &* 4 &+ c] = tile.pixels[r &* tile.width &* 4 &+ c] } }
+                }
+                if kind == 0 { for i in out.pixels.indices where i & 3 != 3 { out.pixels[i] = 255 &- out.pixels[i] } }
+                return .plain(out)
+            }
+            var samples = [Float](repeating: 0, count: width &* height &* channels)
+            for i in 0..<across &* down &* layers {
+                let rows = isTiled ? th : min(th, height &- i / across % down &* th), from = offsets[i]
+                try l.read(try unpacked(from, i < sizes.count ? sizes[i] : data.count &- from, l.stride, l.rows(rows)), i % across, i / across % down, i / (across &* down), rows, &samples)
+            }
+            let deep = l.picture(samples)
+            return depth > 8 && isDeep ? .deep(deep) : .plain(deep.bitmap)
+        }
         let isDeep = isDeep && depth == 16 && (kind == 1 || kind == 2)
+        if kind == 2, channels == 3, depth == 8, !isPlanar, !isTiled, compression == 1, predictor == 1 {
+            // The most common kind needs no steps in between.
+            var out = [UInt8](repeating: 0, count: width &* height &* 4), span = out.mutableSpan, to = span.mutableBytes
+            for y in 0..<down {
+                let rows = min(th, height &- y &* th)
+                guard offsets[y] >= 0, offsets[y] <= data.count, rows &* stride <= data.count &- offsets[y] else { throw .damaged }
+                expand(data.bytes, offsets[y], rows &* width, &to, y &* th &* width &* 4)
+            }
+            return .plain(Bitmap(width: width, height: height, pixels: out))
+        }
         var samples = [UInt8](repeating: 0, count: width &* height &* channels), low = isDeep ? samples : []
         for layer in 0..<layers {
             for ty in 0..<down {
                 for tx in 0..<across {
                     let i = (layer &* down &+ ty) &* across &+ tx, from = offsets[i]
-                    let size = i < sizes.count ? sizes[i] : data.count &- from
-                    guard from >= 0, size >= 0, from <= data.count, size <= data.count &- from else { throw .damaged }
-                    let rows = isTiled ? th : min(th, height &- ty &* th), body = data.extracting(from..<from &+ size)
-                    var raw: [UInt8]
-                    switch compression {
-                    case 1: raw = [UInt8](capacity: size) { out in for k in 0..<size { out.append(body[k]) } }
-                    case 5: raw = unlzw(body, count: stride &* rows)
-                    case 8, 32946: raw = try Inflate.zlib(body, expecting: stride &* rows)
-                    case 32773: raw = unpack(body, count: stride &* rows)
-                    default: throw .damaged
-                    }
+                    let rows = isTiled ? th : min(th, height &- ty &* th)
+                    var raw = try unpacked(from, i < sizes.count ? sizes[i] : data.count &- from, stride, rows)
                     guard raw.count >= stride &* rows else { throw .damaged }
                     if predictor == 2 {
                         for y in 0..<rows {
@@ -155,6 +213,10 @@ public enum TIFF {
             out = [UInt8](repeating: 0, count: width &* height &* 4)
             let s = samples.span
             var to = out.mutableSpan
+            if channels == 3 {
+                do { var bytes = to.mutableBytes; expand(s.bytes, 0, width &* height, &bytes, 0) }
+                return .plain(Bitmap(width: width, height: height, pixels: out))
+            }
             for i in 0..<width &* height {
                 let at = i &* channels, c = multiplied(SIMD4(s[at], s[at &+ 1], s[at &+ 2], extra == 2 ? s[at &+ 3] : 255))
                 to[i &* 4] = c.x; to[i &* 4 &+ 1] = c.y; to[i &* 4 &+ 2] = c.z; to[i &* 4 &+ 3] = c.w
@@ -182,6 +244,21 @@ public enum TIFF {
             }
         }
         return .plain(Bitmap(width: width, height: height, pixels: out))
+    }
+
+    /// Gives `n` pixels of three bytes a fourth.
+    private static func expand(_ from: RawSpan, _ start: Int, _ n: Int, _ to: inout MutableRawSpan, _ place: Int) {
+        var i = 0
+        while i &+ 6 <= n {
+            let v = from.load(fromByteOffset: start &+ i &* 3, as: SIMD16<UInt8>.self)
+            to.storeBytes(of: SIMD16(v[0], v[1], v[2], 255, v[3], v[4], v[5], 255, v[6], v[7], v[8], 255, v[9], v[10], v[11], 255), toByteOffset: place &+ i &* 4, as: SIMD16<UInt8>.self)
+            i &+= 4
+        }
+        while i < n {
+            for k in 0..<3 { to.storeBytes(of: from.load(fromByteOffset: start &+ i &* 3 &+ k, as: UInt8.self), toByteOffset: place &+ i &* 4 &+ k, as: UInt8.self) }
+            to.storeBytes(of: 255, toByteOffset: place &+ i &* 4 &+ 3, as: UInt8.self)
+            i &+= 1
+        }
     }
 
     /// Runs of bytes, after a count each.
@@ -225,6 +302,27 @@ public enum TIFF {
                 // One early, as everyone does it.
                 if next &+ 1 >= 1 &<< size, size < 12 { size &+= 1 }
             }
+            last = (start, out.count &- start)
+        }
+        return out
+    }
+
+    /// The same as very old programs wrote it: from the lowest bit on, and with longer codes only when they are needed.
+    private static func unlzw(old data: Span<UInt8>, count: Int) -> [UInt8] {
+        var out: [UInt8] = [], starts = [Int](repeating: 0, count: 4097), lengths = starts, next = 258, size = 9, bits = 0, have = 0, at = 0, last = (start: 0, length: 0)
+        out.reserveCapacity(count)
+        while out.count < count {
+            while have < size, at < data.count { bits |= Int(data[at]) &<< have; at &+= 1; have &+= 8 }
+            guard have >= size else { break }
+            let code = bits & (1 &<< size &- 1), start = out.count
+            bits &>>= size; have &-= size
+            if code == 257 { break }
+            if code == 256 { next = 258; size = 9; last.length = 0; continue }
+            if code < 256 { out.append(UInt8(code)) } else if code < next { for i in 0..<lengths[code] { out.append(out[starts[code] &+ i]) } } else {
+                guard code == next, last.length > 0 else { break }
+                for i in 0...last.length { out.append(out[last.start &+ i]) }
+            }
+            if last.length > 0, next < 4096 { starts[next] = last.start; lengths[next] = last.length &+ 1; next &+= 1; if next >= 1 &<< size, size < 12 { size &+= 1 } }
             last = (start, out.count &- start)
         }
         return out
@@ -291,3 +389,4 @@ public enum TIFF {
         return out.bytes
     }
 }
+extension UInt8 { fileprivate var turned: UInt8 { var v = self, r: UInt8 = 0; for _ in 0..<8 { r = r &<< 1 | v & 1; v &>>= 1 }; return r } }

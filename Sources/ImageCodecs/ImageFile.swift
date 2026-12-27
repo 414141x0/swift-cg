@@ -4,7 +4,16 @@
 public import ByteCodecs
 public import Raster
 
-public enum ImageFormat: Sendable, CaseIterable { case png, jpeg, gif, tiff, bmp }
+public enum ImageFormat: Sendable, CaseIterable {
+    case png, jpeg, gif, tiff, bmp, webp
+    // Those of games, old programs and small devices.
+    case ico, icns, qoi, tga, pnm, farbfeld, hdr, dds, pcx, sgi, phone, xpixmap, ora
+
+    /// Whether there is a writer, too.
+    public var canBeWritten: Bool { switch self { case .png, .jpeg, .gif, .tiff, .bmp, .webp, .ico, .qoi, .tga, .pnm: true; default: false } }
+    /// Whether a file can have several pictures when it is written.
+    public var canHaveMany: Bool { switch self { case .png, .gif, .tiff, .ico: true; default: false } }
+}
 
 /// What a file says about one of its pictures.
 public struct ImageInfo: Sendable {
@@ -45,22 +54,59 @@ public struct ImageFile: Sendable {
         guard let f = Self.format(of: data.span) else { throw .unsupported }
         format = f; self.data = data
         switch f {
-        case .png: infos = [try PNG.info(data.span)]; loopCount = nil
+        case .png: let p = try PNG(data.span); infos = p.infos; loopCount = p.loopCount
         case .jpeg: infos = [try JPEG.info(data.span)]; loopCount = nil
         case .gif: let g = try GIF(data.span); infos = g.infos; loopCount = g.loopCount
         case .tiff: infos = try TIFF.infos(data.span); loopCount = nil
         case .bmp: infos = [try BMP.info(data.span)]; loopCount = nil
+        case .webp: let w = try WebP(data.span); infos = w.infos; loopCount = w.loopCount
+        case .ico: infos = try ICO.infos(data.span); loopCount = nil
+        case .icns: infos = try ICNS.infos(data.span); loopCount = nil
+        case .qoi: infos = [try QOI.info(data.span)]; loopCount = nil
+        case .tga: infos = [try TGA.info(data.span)]; loopCount = nil
+        case .pnm: infos = [try PNM.info(data.span)]; loopCount = nil
+        case .farbfeld: infos = [try Farbfeld.info(data.span)]; loopCount = nil
+        case .hdr: infos = [try HDR.info(data.span)]; loopCount = nil
+        case .dds: infos = [try DDS.info(data.span)]; loopCount = nil
+        case .pcx: infos = [try PCX.info(data.span)]; loopCount = nil
+        case .sgi: infos = [try SGI.info(data.span)]; loopCount = nil
+        case .phone: infos = [try PhoneBitmap.info(data.span)]; loopCount = nil
+        case .ora: infos = [try OpenRaster.info(data.span)]; loopCount = nil
+        case .xpixmap: infos = [try XPixmap.info(data.span)]; loopCount = nil
         }
     }
     /// - Parameter isSmall: Whether an eighth of the width and height is enough. Only some formats can save time with that, and others don't care.
     public func pixels(at i: Int = 0, isSmall: Bool = false) throws(CodecError) -> ImagePixels {
         guard infos.indices ~= i else { throw .damaged }
         switch format {
-        case .png: return try PNG.pixels(data.span)
-        case .jpeg: return .plain(try JPEG.decode(data.span, isSmall: isSmall))
+        case .png: return try PNG(data.span).pixels(at: i, data.span)
+        case .jpeg: return try JPEG.pixels(data.span, isSmall: isSmall)
         case .gif: return .plain(try GIF(data.span).frame(i, data.span))
         case .tiff: return try TIFF.pixels(data.span, at: i)
         case .bmp: return .plain(try BMP.decode(data.span))
+        case .webp: return .plain(try WebP(data.span).frame(i, data.span))
+        case .ico: return .plain(try ICO.decode(data.span, at: i))
+        case .icns: return .plain(try ICNS.decode(data.span, at: i))
+        case .qoi: return .plain(try QOI.decode(data.span))
+        case .tga: return .plain(try TGA.decode(data.span))
+        case .pnm: return try PNM.pixels(data.span)
+        case .farbfeld: return .deep(try Farbfeld.decode(data.span))
+        case .hdr: return .deep(try HDR.decode(data.span))
+        case .dds: return .plain(try DDS.decode(data.span))
+        case .pcx: return .plain(try PCX.decode(data.span))
+        case .sgi: return try SGI.pixels(data.span)
+        case .phone: return .plain(try PhoneBitmap.decode(data.span))
+        case .ora: return .plain(try OpenRaster.decode(data.span))
+        case .xpixmap: return .plain(try XPixmap.decode(data.span))
+        }
+    }
+
+    /// The same with several cores, where a picture is large and its format allows it.
+    public func pixels(concurrentlyAt i: Int) async throws(CodecError) -> ImagePixels {
+        switch format {
+        case .jpeg where i == 0 && infos[0].depth == 8: .plain(try await JPEG.decode(concurrently: data))
+        case .webp where i == 0: .plain(try await WebP.decode(concurrently: data))
+        default: try pixels(at: i)
         }
     }
 
@@ -69,9 +115,31 @@ public struct ImageFile: Sendable {
         switch b.u32(0) {
         case 0x8950_4E47: return .png
         case 0x4749_4638: return .gif
-        case 0x4949_2A00, 0x4D4D_002A: return .tiff
-        default: return b.u16(0) == 0xFFD8 ? .jpeg : b.u16(0) == 0x424D ? .bmp : nil
+        case 0x5249_4646 where b.u32(8) == 0x5745_4250: return .webp
+        case 0x4949_2A00, 0x4D4D_002A, 0x4949_2B00, 0x4D4D_002B: return .tiff
+        case 0x716F_6966: return .qoi
+        case 0x6963_6E73: return .icns
+        case 0x4444_5320: return .dds
+        case 0x504B_0304 where (try? OpenRaster.info(data)) != nil: return .ora
+        case 0x6661_7262: return .farbfeld
+        case 0x0000_0100: return .ico
+        // A Targa may start like that, too.
+        case 0x0000_0200 where (try? ICO.infos(data)) != nil: return .ico
+        default: break
         }
+        switch b.u16(0) {
+        case 0xFFD8: return .jpeg
+        case 0x424D: return .bmp
+        case 0x233F: return .hdr
+        case 474: return .sgi
+        case 0x5031...0x5037: return .pnm
+        default: break
+        }
+        if (try? PCX.info(data)) != nil { return .pcx }
+        if XPixmap.isXPM(data) || XPixmap.isXBM(data) { return .xpixmap }
+        // These have no name of their own, but all has to fit.
+        if (try? PhoneBitmap.info(data)) != nil { return .phone }
+        return (try? TGA.info(data)) != nil ? .tga : nil
     }
 }
 
@@ -84,6 +152,20 @@ extension Bitmap {
         case .tiff: self = try TIFF.decode(data)
         case .gif: self = try GIF(data).frame(0, data)
         case .bmp: self = try BMP.decode(data)
+        case .webp: self = try WebP(data).frame(0, data)
+        case .ico: self = try ICO.decode(data)
+        case .icns: self = try ICNS.decode(data)
+        case .qoi: self = try QOI.decode(data)
+        case .tga: self = try TGA.decode(data)
+        case .pnm: self = try PNM.pixels(data).bitmap
+        case .farbfeld: self = try Farbfeld.decode(data).bitmap
+        case .hdr: self = try HDR.decode(data).bitmap
+        case .dds: self = try DDS.decode(data)
+        case .pcx: self = try PCX.decode(data)
+        case .sgi: self = try SGI.pixels(data).bitmap
+        case .phone: self = try PhoneBitmap.decode(data)
+        case .ora: self = try OpenRaster.decode(data)
+        case .xpixmap: self = try XPixmap.decode(data)
         case nil: throw .unsupported
         }
     }

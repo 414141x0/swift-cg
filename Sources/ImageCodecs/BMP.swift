@@ -19,7 +19,7 @@ public enum BMP {
                 if b.u32(38) > 0, b.u32(42) > 0 { density = SIMD2(Double(b.u32(38)), Double(b.u32(42))) * 0.0254 }
             }
             guard 1...16384 ~= width, 1...16384 ~= height else { throw .damaged }
-            guard [1, 4, 8, 16, 24, 32].contains(bits), packing <= 3 || packing == 6, packing != 2 || bits == 4, packing != 1 || bits == 8 else { throw .unsupported }
+            guard [1, 2, 4, 8, 16, 24, 32].contains(bits), packing <= 3 || packing == 6, packing != 2 || bits == 4, packing != 1 || bits == 8 else { throw .unsupported }
             if packing == 3 || packing == 6 {
                 masks = SIMD4(UInt32(b.u32(54)), UInt32(b.u32(58)), UInt32(b.u32(62)), size >= 56 || packing == 6 ? UInt32(b.u32(66)) : 0)
                 if size == 40 { table &+= packing == 6 ? 16 : 12 }

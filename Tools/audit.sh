@@ -11,7 +11,7 @@ flags=(-O -wmo -package-name swift_cg -parse-as-library -swift-version 6 -enable
        -enable-experimental-feature Lifetimes -strict-memory-safety -warnings-as-errors -I $out)
 # The packages this one stands on, where SwiftPM or a local copy has them.
 packages=($root/Packages $root/.build/checkouts)
-targets=(SIMDKit Raster CG ByteCodecs ImageCodecs CGImageIO)
+targets=(SIMDKit Raster CG PackedBits ByteCodecs ImageCodecs CGImageIO)
 failed=0
 for m in $targets; do
     sources=($root/Sources/$m(N) $^packages/*/Sources/$m(N))

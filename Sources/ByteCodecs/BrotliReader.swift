@@ -1,5 +1,7 @@
 // ByteCodecs/BrotliReader.swift
 
+import PackedBits
+
 /// Brotli (RFC 7932), which WOFF 2 is packed with.
 public enum Brotli {
     package static let blockLengths: InlineArray<26, (Int, Int)> = [

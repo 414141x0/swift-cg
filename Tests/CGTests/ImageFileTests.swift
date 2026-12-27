@@ -101,7 +101,7 @@ private typealias OwnImage = CG.CGImage
             #expect(mean < 45, "\(type) \(mean)")
         }
     }
-    @Test(arguments: ImageFormat.allCases) func `others read our files`(_ format: ImageFormat) throws {
+    @Test(arguments: ImageFormat.allCases.filter { $0.canBeWritten && $0 != .qoi }) func `others read our files`(_ format: ImageFormat) throws {
         let isOpaque = format == .jpeg || format == .gif, b = Self.drawing(isOpaque: isOpaque)
         let image = try #require(OwnImage(width: b.width, height: b.height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: b.width * 4, space: CG.CGColorSpace(name: CG.CGColorSpace.sRGB)!, bitmapInfo: .init(rawValue: 1),
                                             provider: CG.CGDataProvider(data: b.pixels)!, decode: nil, shouldInterpolate: true, intent: .defaultIntent))
@@ -116,7 +116,7 @@ private typealias OwnImage = CG.CGImage
         if format == .png || format == .jpeg {
             #expect(p["Orientation"] as? Int == 6 && ((p["{Exif}"] as? [String: Any])?["ExposureTime"] as? Double) == 0.01 && (p["{TIFF}"] as? [String: Any])?["Make"] as? String == "Loom")
         }
-        if format != .gif { #expect(((p["DPIWidth"] as? Double ?? 0) - 144).magnitude < 0.1) }
+        if [.png, .jpeg, .tiff, .bmp].contains(format) { #expect(((p["DPIWidth"] as? Double ?? 0) - 144).magnitude < 0.1) }
         let own = try ImageFile(d).infos[0]
         if format == .png || format == .jpeg { #expect(own.orientation == 6 && own.tags[.exif, 0x829A] == .numbers([0.01]) && own.tags[.image, 0x010F] == .text("Loom")) }
     }
@@ -168,7 +168,7 @@ private typealias OwnImage = CG.CGImage
         to.add(s, at: 1) { $0.orientation = 3 }
         let e = try #require(to.finalize()), other = CGImageSourceCreateWithData(Data(e) as CFData, nil)!
         #expect(CGImageSourceGetCount(other) == 2 && CGImageSourceCreateImageAtIndex(other, 1, nil)?.height == 40 && Source(data: e)?.info(at: 1)?.orientation == 3)
-        #expect(Destination(type: "public.png", count: 2) == nil && Destination(type: "public.heic") == nil)
+        #expect(Destination(type: "public.jpeg", count: 2) == nil && Destination(type: "public.heic") == nil)
     }
     @Test(arguments: 1...8) func `small pictures stand upright`(_ o: Int) throws {
         let b = Self.drawing(480, 320, isOpaque: true), d = Self.write([Self.apple(b, isOpaque: true)], "public.jpeg", [kCGImagePropertyOrientation: o, kCGImageDestinationLossyCompressionQuality: 1])
