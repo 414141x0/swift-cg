@@ -6,32 +6,36 @@ import PackedBits
 public enum Inflate {
     package static let order: InlineArray<19, Int> = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
 
-    public static func zlib(_ input: Span<UInt8>, expecting size: Int = 0) throws(CodecError) -> [UInt8] {
+    public static func zlib(_ input: Span<UInt8>, expecting size: Int = 0, limit: Int = .max) throws(CodecError) -> [UInt8] {
         let b = ByteView(input), header = b.u16(0)
         guard input.count >= 6, header &>> 8 & 15 == 8, header % 31 == 0 else { throw .damaged }
-        return try raw(input.extracting((header & 0x20 == 0 ? 2 : 6)...), expecting: size)
+        return try raw(input.extracting((header & 0x20 == 0 ? 2 : 6)...), expecting: size, limit: limit)
     }
 
-    public static func gzip(_ input: Span<UInt8>) throws(CodecError) -> [UInt8] {
+    public static func gzip(_ input: Span<UInt8>, limit: Int = .max) throws(CodecError) -> [UInt8] {
         let b = ByteView(input), flags = b.u8(3)
         var p = 10
         if flags & 4 != 0 { p &+= 2 &+ b.u8(10) &+ b.u8(11) &<< 8 }
         for bit in [8, 16] where flags & bit != 0 { while b.u8(p) != 0 { p &+= 1 }; p &+= 1 }
         if flags & 2 != 0 { p &+= 2 }
         guard b.u16(0) == 0x1F8B, p < input.count else { throw .damaged }
-        return try raw(input.extracting(p...))
+        return try raw(input.extracting(p...), limit: limit)
     }
 
-    /// `size` is how much is expected to come out, if that is known.
-    public static func raw(_ input: Span<UInt8>, expecting size: Int = 0) throws(CodecError) -> [UInt8] {
+    /// - Parameters:
+    ///   - size: How much is expected to come out, if that is known.
+    ///   - limit: How much may come out. What comes from others can become a thousand times as large.
+    public static func raw(_ input: Span<UInt8>, expecting size: Int = 0, limit: Int = .max) throws(CodecError) -> [UInt8] {
         // Nothing gets more than 1032 times as large.
         var out = [UInt8](repeating: 0, count: max(4096, min(size, input.count &* 1032)) &+ InflateStream.room), n = 0
         var stream = InflateStream(input.bytes)
         while true {
             var span = out.mutableSpan, place = span.mutableBytes
             if try stream.read(into: &place, at: &n) { break }
+            guard n <= limit else { throw .damaged }
             out.append(contentsOf: repeatElement(0, count: out.count))
         }
+        guard n <= limit else { throw .damaged }
         out.removeLast(out.count &- n)
         return out
     }

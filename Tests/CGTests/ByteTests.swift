@@ -63,4 +63,11 @@ import Testing
         #expect(packed.count < 200)
         #expect(try Brotli.decompress(packed.span, after: old.span, expecting: new.count) == new)
     }
+
+    @Test func `what unpacks to too much is refused`() throws {
+        let packed = Deflate.zlib([UInt8](repeating: 7, count: 5_000_000)), exact = try Inflate.zlib(packed.span, limit: 5_000_000)
+        #expect(packed.count < 10_000 && exact.count == 5_000_000)
+        #expect(throws: CodecError.damaged) { _ = try Inflate.zlib(packed.span, limit: 4_999_999) }
+        #expect(throws: CodecError.damaged) { _ = try Inflate.zlib(packed.span, limit: 1000) }
+    }
 }
