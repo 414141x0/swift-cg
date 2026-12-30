@@ -56,12 +56,17 @@ package struct InflateStream: ~Copyable, ~Escapable {
     }
 
     /// Writes from `n` on. Returns true at the end, and false when there is no more place.
+    /// - Parameter stopsAtEnd: Whether it may also end where the bytes do, if that is between two blocks.
     @_lifetime(self: copy self)
-    package mutating func read(into out: inout MutableRawSpan, at n: inout Int) throws(CodecError) -> Bool {
+    package mutating func read(into out: inout MutableRawSpan, at n: inout Int, stopsAtEnd: Bool = false) throws(CodecError) -> Bool {
         while true {
             switch state {
             case .between:
                 if isLast { return true }
+                if stopsAtEnd, bits.position >= bits.bytes.byteCount {
+                    guard bits.count & 7 == 0, !bits.isShort else { throw .damaged }
+                    return true
+                }
                 isLast = bits.take(1) == 1
                 switch bits.take(2) {
                 case 0:

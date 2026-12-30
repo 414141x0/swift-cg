@@ -19,7 +19,7 @@ let pixels = context.data        // [UInt8]
 | `Raster` | What is underneath, to use directly: `Path`, `Stroker`, `CoverageBuilder`, `Canvas`, `DeepCanvas`, gradients and 32 ways to blend, in `Float` with y pointing down |
 | `CGImageIO` | `CGImageSource` and `CGImageDestination`: pictures from files and into them, with what a camera says about them, and small versions |
 | `ImageCodecs` | PNG, JPEG, WebP, TIFF, GIF, BMP and thirteen others, to use directly |
-| `ByteCodecs` | Deflate and Brotli, both ways, ZIP archives, and checksums |
+| `ByteCodecs` | Deflate and Brotli, both ways, streams of messages (`ZlibStream`), ZIP archives, and checksums |
 
 ## Files
 
