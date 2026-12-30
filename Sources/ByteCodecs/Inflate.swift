@@ -37,110 +37,6 @@ public enum Inflate {
     }
 }
 
-/// Persistent streaming RFC 1950 (zlib) and RFC 1951 (raw DEFLATE) decompressor supporting
-/// `Z_SYNC_FLUSH` (`00 00 FF FF`) frame boundaries across a retained 32 KiB sliding dictionary.
-///
-/// Designed for continuous transport streams such as Discord Gateway `compress=zlib-stream`
-/// and RFC 7692 WebSocket `permessage-deflate`, with zero external dependencies and 16-byte
-/// SIMD back-reference copying.
-public struct ZlibStream: ~Copyable, Sendable {
-    private static let windowSize = 32_768
-    private var history: [UInt8]
-    private var pending: [UInt8]
-    private var headerParsed: Bool
-    private let isRaw: Bool
-
-    /// Creates a new persistent decompressor.
-    ///
-    /// - Parameter raw: Pass `false` (default) for zlib-wrapped streams (RFC 1950, 2-byte header),
-    ///   or `true` for raw DEFLATE streams (RFC 1951 / RFC 7692 `permessage-deflate`).
-    public init(raw: Bool = false) {
-        self.history = []
-        self.history.reserveCapacity(Self.windowSize)
-        self.pending = []
-        self.pending.reserveCapacity(8192)
-        self.isRaw = raw
-        self.headerParsed = raw
-    }
-
-    /// Resets the sliding dictionary and framing state for a fresh transport connection.
-    public mutating func reset() {
-        history.removeAll(keepingCapacity: true)
-        pending.removeAll(keepingCapacity: true)
-        headerParsed = isRaw
-    }
-
-    /// `true` when the accumulated compressed buffer ends with the 4-byte `Z_SYNC_FLUSH` trailer (`00 00 FF FF`).
-    public var hasSyncFlushSuffix: Bool {
-        let c = pending.count
-        return c >= 4
-            && pending[c &- 4] == 0x00
-            && pending[c &- 3] == 0x00
-            && pending[c &- 2] == 0xFF
-            && pending[c &- 1] == 0xFF
-    }
-
-    /// Appends compressed wire bytes into the pending input buffer without decompressing yet.
-    public mutating func append(_ chunk: borrowing Span<UInt8>) {
-        guard !chunk.isEmpty else { return }
-        pending.reserveCapacity(pending.count &+ chunk.count)
-        for i in 0..<chunk.count { pending.append(chunk[i]) }
-    }
-
-    /// Appends `chunk` and immediately decompresses if a `Z_SYNC_FLUSH` (`00 00 FF FF`) boundary
-    /// is complete; otherwise returns `nil` while waiting for continuation frames.
-    public mutating func decompress(_ chunk: borrowing Span<UInt8>) throws(CodecError) -> [UInt8]? {
-        append(chunk)
-        guard hasSyncFlushSuffix else { return nil }
-        return try inflatePending()
-    }
-
-    /// Decompresses all currently buffered bytes up to a byte-aligned `Z_SYNC_FLUSH` or final block boundary,
-    /// updates the persistent 32 KiB sliding dictionary, and clears the pending input buffer.
-    public mutating func inflatePending() throws(CodecError) -> [UInt8] {
-        guard !pending.isEmpty else { return [] }
-        var start = 0
-        if !headerParsed {
-            guard pending.count >= 2 else { throw .damaged }
-            let header = (Int(pending[0]) &<< 8) | Int(pending[1])
-            guard (header &>> 8) & 15 == 8, header % 31 == 0 else { throw .damaged }
-            start = (header & 0x20 == 0) ? 2 : 6
-            guard start <= pending.count else { throw .damaged }
-            headerParsed = true
-        }
-
-        let prefixLen = history.count
-        let initialFree = max(4096, (pending.count &- start) &* 4) &+ InflateStream.room
-        var work = [UInt8](repeating: 0, count: prefixLen &+ initialFree)
-        for i in 0..<prefixLen { work[i] = history[i] }
-
-        var n = prefixLen
-        do {
-            let src = pending.span.extracting(start...)
-            var stream = InflateStream(src.bytes)
-            while true {
-                var span = work.mutableSpan
-                var place = span.mutableBytes
-                if try stream.read(into: &place, at: &n, stopAtInputEnd: true) { break }
-                work.append(contentsOf: repeatElement(0, count: max(4096, work.count)))
-            }
-        }
-
-        let produced = n &- prefixLen
-        let result = [UInt8](capacity: produced) { out in
-            for i in prefixLen..<n { out.append(work[i]) }
-        }
-
-        let keepStart = max(0, n &- Self.windowSize)
-        let keepCount = n &- keepStart
-        history.removeAll(keepingCapacity: true)
-        history.reserveCapacity(keepCount)
-        for i in keepStart..<n { history.append(work[i]) }
-        pending.removeAll(keepingCapacity: true)
-        return result
-    }
-}
-
 /// Unpacks as much as there is place for, and goes on from there the next time.
 package struct InflateStream: ~Copyable, ~Escapable {
     /// How much place there has to be behind what comes out. The last 32 KB that came out have to stay where they are, too.
@@ -160,15 +56,17 @@ package struct InflateStream: ~Copyable, ~Escapable {
     }
 
     /// Writes from `n` on. Returns true at the end, and false when there is no more place.
-    /// When `stopAtInputEnd` is `true`, returns `true` cleanly at a byte-aligned `Z_SYNC_FLUSH` boundary
-    /// even when the DEFLATE stream has not yet emitted a `BFINAL=1` block.
+    /// - Parameter stopsAtEnd: Whether it may also end where the bytes do, if that is between two blocks.
     @_lifetime(self: copy self)
-    package mutating func read(into out: inout MutableRawSpan, at n: inout Int, stopAtInputEnd: Bool = false) throws(CodecError) -> Bool {
+    package mutating func read(into out: inout MutableRawSpan, at n: inout Int, stopsAtEnd: Bool = false) throws(CodecError) -> Bool {
         while true {
             switch state {
             case .between:
                 if isLast { return true }
-                if stopAtInputEnd && bits.position >= bits.bytes.byteCount { return true }
+                if stopsAtEnd, bits.position >= bits.bytes.byteCount {
+                    guard bits.count & 7 == 0, !bits.isShort else { throw .damaged }
+                    return true
+                }
                 isLast = bits.take(1) == 1
                 switch bits.take(2) {
                 case 0:
