@@ -68,6 +68,17 @@ let hdr = CGContext(data: nil, width: 200, height: 200, bitsPerComponent: 16, by
 - Gradients are mixed in their own colour space whatever that of the context is, and functions of shadings are sampled at 257 places.
 - There is no CMYK drawing, only colours that are given so, and nothing for PDF or printing. Text is left to [swift-font](https://github.com/414141x0/swift-font), which draws into these contexts.
 
+## What isn't there
+
+| Of Apple's names, without those for C | Here |
+| --- | ---: |
+| Drawing: contexts, paths, colours, gradients, pictures, fonts | 437 of 580 |
+| Light brighter than white: tone mapping, headroom | 4 of 89 |
+| PDF and PostScript, read or written | none |
+| Windows, displays, mouse and keyboard | none, and there won't be: only the system can do that |
+
+What is missing of the first is mostly ways to describe the bytes of a picture (`CGBitmapLayout`, `CGColorDataFormat`), the values of a `CGFont` that [swift-font](https://github.com/414141x0/swift-font) has under other names, and the switches for smoothing text.
+
 ## Speed
 
 One thread of an M4 Pro, into 1000 × 1000 pixels:
